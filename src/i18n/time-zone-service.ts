@@ -142,10 +142,16 @@ export class TimeZoneService {
             return;
         }
 
-        this.#unsubscribe = this.#source.subscribe(() => {
-            this.refresh();
+        let unsubscribe: (() => void) | null = null;
+
+        // Signals during subscription or after dispose have no live owner.
+        unsubscribe = this.#source.subscribe(() => {
+            if (unsubscribe !== null && this.#unsubscribe === unsubscribe) {
+                this.refresh();
+            }
         });
 
+        this.#unsubscribe = unsubscribe;
         this.refresh();
     }
 

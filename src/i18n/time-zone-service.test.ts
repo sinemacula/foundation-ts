@@ -274,6 +274,70 @@ describe('TimeZoneService', () => {
             expect(listener).toHaveBeenCalledExactlyOnceWith('Asia/Tokyo', 'system');
         });
 
+        it('commits nothing when the source signals and then throws during subscription', () => {
+            const error = new Error('subscribe failed');
+            const { service, source } = makeService();
+            const listener = vi.fn();
+
+            vi.spyOn(source, 'subscribe').mockImplementationOnce(handler => {
+                source.zone = 'Asia/Tokyo';
+                handler();
+
+                throw error;
+            });
+            service.subscribe(listener);
+
+            expect(() => service.start()).toThrow(error);
+            expect(service.resolved()).toBe('Europe/London');
+            expect(listener).not.toHaveBeenCalled();
+        });
+
+        it('honours a dispose from a listener notified as it starts', () => {
+            const { service, source } = makeService();
+            const subscribe = source.subscribe.bind(source);
+            const handlers: (() => void)[] = [];
+
+            vi.spyOn(source, 'subscribe').mockImplementationOnce(cb => {
+                handlers.push(cb);
+                source.zone = 'Asia/Tokyo';
+                cb();
+
+                return subscribe(cb);
+            });
+            service.subscribe(() => {
+                service.dispose();
+            });
+            service.start();
+            source.zone = 'Europe/Paris';
+            handlers[0]?.();
+
+            expect(source.unsubscribeCount).toBe(1);
+            expect(service.resolved()).toBe('Asia/Tokyo');
+        });
+
+        it('ignores a signal from a subscription it has since replaced', () => {
+            const { service, source } = makeService();
+            const handlers: (() => void)[] = [];
+            const subscribe = source.subscribe.bind(source);
+
+            vi.spyOn(source, 'subscribe').mockImplementation(cb => {
+                handlers.push(cb);
+
+                return subscribe(cb);
+            });
+            service.start();
+            service.dispose();
+            service.start();
+            source.zone = 'Asia/Tokyo';
+            handlers[0]?.();
+
+            expect(service.resolved()).toBe('Europe/London');
+
+            handlers[1]?.();
+
+            expect(service.resolved()).toBe('Asia/Tokyo');
+        });
+
         it('commits nothing when the subscription throws, so a retry notifies', () => {
             const error = new Error('subscribe failed');
             const { service, source } = makeService();
