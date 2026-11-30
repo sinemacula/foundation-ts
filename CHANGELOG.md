@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/sinemacula/foundation-ts/compare/v0.3.0...v0.4.0) (2026-11-30)
+
+
+### Features
+
+* **i18n:** add a time-zone preference service ([#81](https://github.com/sinemacula/foundation-ts/issues/81)) ([f48c583](https://github.com/sinemacula/foundation-ts/commit/f48c583b4f7fe38e9268a5095cae7b4e82fb1237))
+
 ## [0.3.0](https://github.com/sinemacula/foundation-ts/compare/v0.2.0...v0.3.0) (2026-11-24)
 
 
