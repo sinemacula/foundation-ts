@@ -462,6 +462,33 @@ describe('TimeZoneService', () => {
             expect(listener).toHaveBeenCalledExactlyOnceWith('Asia/Tokyo', 'Asia/Tokyo');
         });
 
+        it.each([
+            ['Asia/Tokyo', 'UTC', [['UTC', 'system']]],
+            ['UTC', 'UTC', [['UTC', 'system']]],
+        ])(
+            'settles a change to system from %s when onError refreshes against a failed source',
+            (initialStored, resolved, calls) => {
+                const listener = vi.fn();
+                let current: TimeZoneService | null = null;
+                const { service, source, storage } = makeService({
+                    initialStored,
+                    onError: vi.fn(() => {
+                        current?.refresh();
+                    }),
+                });
+
+                current = service;
+                service.subscribe(listener);
+                source.zone = new Error('no zone');
+                service.setPreference('system');
+
+                expect(storage.get('timeZone')).toBe('system');
+                expect(service.preference()).toBe('system');
+                expect(service.resolved()).toBe(resolved);
+                expect(listener.mock.calls).toStrictEqual(calls);
+            },
+        );
+
         it('reports a continuing source failure once, and again after it recovers', () => {
             const error = new Error('no zone');
             const onError = vi.fn();

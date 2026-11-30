@@ -99,6 +99,9 @@ export class TimeZoneService {
     /** The current resolved zone. */
     #resolved: string;
 
+    /** The preference {@link resolved} was last resolved from. */
+    #resolvedFrom: TimeZonePreference;
+
     /** Whether the last source read failed, so a continuing failure is reported once. */
     #sourceFailing = false;
 
@@ -117,6 +120,7 @@ export class TimeZoneService {
         this.#preference = this.#readPreference();
         this.#explicitZone = this.#resolveStored(this.#preference);
         this.#resolved = this.#derive(this.#explicitZone);
+        this.#resolvedFrom = this.#preference;
     }
 
     /**
@@ -244,13 +248,15 @@ export class TimeZoneService {
     }
 
     /**
-     * Resolve and adopt a preference, notifying when the preference or the
-     * resolved zone changed. A commit made while resolving wins.
+     * Adopt a preference and resolve it, notifying when the preference or the
+     * resolved zone changed. A commit made while resolving settles instead.
      */
     #commit(preference: TimeZonePreference, explicitZone: string | null): void {
         const commit = {};
 
         this.#latestCommit = commit;
+        this.#preference = preference;
+        this.#explicitZone = explicitZone;
 
         const resolved = this.#derive(explicitZone);
 
@@ -258,11 +264,10 @@ export class TimeZoneService {
             return;
         }
 
-        const changed = preference !== this.#preference || resolved !== this.#resolved;
+        const changed = preference !== this.#resolvedFrom || resolved !== this.#resolved;
 
-        this.#preference = preference;
-        this.#explicitZone = explicitZone;
         this.#resolved = resolved;
+        this.#resolvedFrom = preference;
 
         if (changed) {
             this.#listeners.emit({ resolved, preference });
