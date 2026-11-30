@@ -443,6 +443,25 @@ describe('TimeZoneService', () => {
             expect(service.resolved()).toBe('Europe/London');
         });
 
+        it('keeps a preference set from onError while resolving a failed source', () => {
+            const listener = vi.fn();
+            let current: TimeZoneService | null = null;
+            const { service, source } = makeService({
+                onError: vi.fn(() => {
+                    current?.setPreference('Asia/Tokyo');
+                }),
+            });
+
+            current = service;
+            service.subscribe(listener);
+            source.zone = new Error('no zone');
+            service.refresh();
+
+            expect(service.preference()).toBe('Asia/Tokyo');
+            expect(service.resolved()).toBe('Asia/Tokyo');
+            expect(listener).toHaveBeenCalledExactlyOnceWith('Asia/Tokyo', 'Asia/Tokyo');
+        });
+
         it('reports a continuing source failure once, and again after it recovers', () => {
             const error = new Error('no zone');
             const onError = vi.fn();

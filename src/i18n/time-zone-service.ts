@@ -102,6 +102,9 @@ export class TimeZoneService {
     /** Whether the last source read failed, so a continuing failure is reported once. */
     #sourceFailing = false;
 
+    /** The latest commit, so one made from `onError` while resolving supersedes the outer one. */
+    #latestCommit: object | null = null;
+
     /** The source unsubscribe, while started. */
     #unsubscribe: (() => void) | null = null;
 
@@ -113,7 +116,7 @@ export class TimeZoneService {
         this.#listeners = new SubscriberList(this.#onError);
         this.#preference = this.#readPreference();
         this.#explicitZone = this.#resolveStored(this.#preference);
-        this.#resolved = this.#derive();
+        this.#resolved = this.#derive(this.#explicitZone);
     }
 
     /**
@@ -241,31 +244,37 @@ export class TimeZoneService {
     }
 
     /**
-     * Adopt a preference and re-resolve, notifying when the preference or the
-     * resolved zone changed.
+     * Resolve and adopt a preference, notifying when the preference or the
+     * resolved zone changed. A commit made while resolving wins.
      */
     #commit(preference: TimeZonePreference, explicitZone: string | null): void {
-        const changed = preference !== this.#preference;
+        const commit = {};
 
-        this.#preference = preference;
-        this.#explicitZone = explicitZone;
+        this.#latestCommit = commit;
 
-        const resolved = this.#derive();
+        const resolved = this.#derive(explicitZone);
 
-        if (!changed && resolved === this.#resolved) {
+        if (this.#latestCommit !== commit) {
             return;
         }
 
+        const changed = preference !== this.#preference || resolved !== this.#resolved;
+
+        this.#preference = preference;
+        this.#explicitZone = explicitZone;
         this.#resolved = resolved;
-        this.#listeners.emit({ resolved, preference });
+
+        if (changed) {
+            this.#listeners.emit({ resolved, preference });
+        }
     }
 
     /**
      * Resolve the preference, deferring to the system zone without a usable
      * explicit one.
      */
-    #derive(): string {
-        return this.#explicitZone ?? this.#systemZone();
+    #derive(explicitZone: string | null): string {
+        return explicitZone ?? this.#systemZone();
     }
 
     /**
