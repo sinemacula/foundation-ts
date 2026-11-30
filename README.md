@@ -32,7 +32,7 @@ platform-specific arrives through a port.
 | `src/connectivity/`  | The connectivity-observation contract each platform adapts                                                         | `ConnectivityMonitor`     |
 | `src/feature-flags/` | Resolves feature flags through a swappable provider (static adapter included)                                      | `FeatureFlags`            |
 | `src/http/`          | HTTP client: a fetch adapter behind a port, a typed error hierarchy, and bearer-token attach + refresh-and-retry   | `HttpClient`              |
-| `src/i18n/`          | Locale detection, persistence and negotiation, free of any rendering library                                       | `LocaleService`           |
+| `src/i18n/`          | Locale and time-zone preferences: detection, persistence and negotiation, free of any rendering library            | `LocaleService`           |
 | `src/logging/`       | A minimal logging port with console and no-op adapters                                                             | `Logger`                  |
 | `src/notifications/` | The toast and confirm-dialog ports each platform's notification services implement                                 | `Toaster` / `Confirmer`   |
 | `src/query/`         | Resource queries: the `ApiQuery` builder, a typed filter DSL, envelope mapping and `ResourceClient`                | `ResourceClient`          |
@@ -183,12 +183,25 @@ exports the registries behind these rules for other transport adapters, and `sup
 
 ### Contained failures
 
-`StaticFeatureFlags`, `ColorSchemeService` and `installPageTracking` take an optional `onError` sink, as
-`WebSocketConnection` does: a synchronous throw from a change handler, listener, tracker or breadcrumb trail goes to the
-sink and never stops the others or reaches the caller. Flag-change handlers and scheme listeners follow the realtime
-registration rules: each subscribe is its own registration, a change reaches the handlers registered when it was made,
-and a change made from a handler is delivered after the current one. Page tracking records only completed navigations,
-by path: query strings and hashes never reach the tracker or the trail.
+`StaticFeatureFlags`, `ColorSchemeService`, `TimeZoneService` and `installPageTracking` take an optional `onError` sink,
+as `WebSocketConnection` does: a synchronous throw from a change handler, listener, tracker or breadcrumb trail goes to
+the sink and never stops the others or reaches the caller. Flag-change handlers and preference listeners follow the
+realtime registration rules: each subscribe is its own registration, a change reaches the handlers registered when it
+was made, and a change made from a handler is delivered after the current one. Page tracking records only completed
+navigations, by path: query strings and hashes never reach the tracker or the trail.
+
+### Time zones
+
+`TimeZoneService` holds the device's time-zone preference: `system`, stored as intent, or an IANA zone the user picked,
+persisted raw under `timeZone`. `resolved()` is the zone to format with. A stored zone the runtime cannot use renders in
+the system zone, reaches `onError` and stays stored for a runtime that can; a failing system source falls back to UTC.
+`setPreference()` throws an `I18nError` for an unknown zone or a numeric offset such as `+01:00`, which has no daylight
+saving rules. Browsers have no zone-change event, so the platform source signals moments the zone may have moved (focus,
+visibility) and `refresh()` re-reads it on demand. Listeners hear preference and resolved-zone changes, not the current
+state, so apply `resolved()` when wiring.
+
+An account's zone stays with the app, as the locale does: the account zone, then the device preference, then the system
+zone. Apply it over `resolved()`, never through `setPreference()`, which would overwrite the device's choice.
 
 ### Adapter contracts
 

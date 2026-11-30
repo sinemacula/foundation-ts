@@ -150,6 +150,14 @@
             "types": "./dist/i18n/locale-service.d.ts",
             "default": "./dist/i18n/locale-service.js"
         },
+        "./i18n/time-zone": {
+            "types": "./dist/i18n/time-zone.d.ts",
+            "default": "./dist/i18n/time-zone.js"
+        },
+        "./i18n/time-zone-service": {
+            "types": "./dist/i18n/time-zone-service.d.ts",
+            "default": "./dist/i18n/time-zone-service.js"
+        },
         "./logging/logger": {
             "types": "./dist/logging/logger.d.ts",
             "default": "./dist/logging/logger.js"

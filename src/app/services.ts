@@ -9,6 +9,7 @@ import type { AnalyticsTracker } from '../analytics/analytics-tracker';
 import type { ConfigRepository, DeepReadonly } from '../config/config-repository';
 import type { FeatureFlags } from '../feature-flags/feature-flags';
 import type { HttpClient } from '../http/http-client';
+import type { TimeZoneService } from '../i18n/time-zone-service';
 import type { Logger } from '../logging/logger';
 import type { Confirmer } from '../notifications/confirmer';
 import type { Toaster } from '../notifications/toaster';
@@ -28,6 +29,7 @@ const analyticsHolder = createServiceHolder<AnalyticsTracker>('analytics tracker
 const loggerHolder = createServiceHolder<Logger>('logger');
 const featureFlagsHolder = createServiceHolder<FeatureFlags>('feature-flag adapter');
 const colorSchemeHolder = createServiceHolder<ColorSchemeService>('colour scheme service');
+const timeZoneHolder = createServiceHolder<TimeZoneService>('time zone service');
 const realtimeHolder = createServiceHolder<RealtimeConnection>('realtime connection');
 
 const baseHolders = [
@@ -41,6 +43,7 @@ const baseHolders = [
     loggerHolder,
     featureFlagsHolder,
     colorSchemeHolder,
+    timeZoneHolder,
     realtimeHolder,
 ] as const;
 
@@ -211,6 +214,22 @@ export function installColorScheme(instance: ColorSchemeService): void {
  */
 export function colorScheme(): ColorSchemeService {
     return colorSchemeHolder.resolve();
+}
+
+/**
+ * Install the time-zone service. Called once at boot.
+ */
+export function installTimeZone(instance: TimeZoneService): void {
+    timeZoneHolder.install(instance);
+}
+
+/**
+ * The active time-zone service.
+ *
+ * @throws {SupportError} when called before {@link installTimeZone}
+ */
+export function timeZone(): TimeZoneService {
+    return timeZoneHolder.resolve();
 }
 
 /**

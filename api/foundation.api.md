@@ -163,6 +163,7 @@ import type { AnalyticsTracker } from "../analytics/analytics-tracker.js";
 import type { ConfigRepository, DeepReadonly } from "../config/config-repository.js";
 import type { FeatureFlags } from "../feature-flags/feature-flags.js";
 import type { HttpClient } from "../http/http-client.js";
+import type { TimeZoneService } from "../i18n/time-zone-service.js";
 import type { Logger } from "../logging/logger.js";
 import type { Confirmer } from "../notifications/confirmer.js";
 import type { Toaster } from "../notifications/toaster.js";
@@ -191,6 +192,8 @@ export declare function installFeatureFlags(instance: FeatureFlags): void;
 export declare function featureFlags(): FeatureFlags;
 export declare function installColorScheme(instance: ColorSchemeService): void;
 export declare function colorScheme(): ColorSchemeService;
+export declare function installTimeZone(instance: TimeZoneService): void;
+export declare function timeZone(): TimeZoneService;
 export declare function installRealtime(instance: RealtimeConnection): void;
 export declare function realtime(): RealtimeConnection;
 export declare function resetFoundationServices(): void;
@@ -704,6 +707,47 @@ export declare class LocaleService {
     match(candidate: string): string | null;
     persist(locale: string): void;
 }
+```
+
+## dist/i18n/time-zone-service.d.ts
+
+Exported as `@sinemacula/foundation/i18n/time-zone-service`.
+
+```ts
+import { type TimeZonePreference } from "./time-zone.js";
+import type { KeyValueStorage } from "../storage/key-value-storage.js";
+export interface SystemTimeZoneSource {
+    timeZone(): string;
+    subscribe(cb: () => void): () => void;
+}
+export type TimeZoneListener = (resolved: string, preference: TimeZonePreference) => void;
+export interface TimeZoneServiceOptions {
+    readonly storage: KeyValueStorage;
+    readonly source: SystemTimeZoneSource;
+    readonly storageKey?: string;
+    readonly onError?: (error: unknown) => void;
+}
+export declare class TimeZoneService {
+    #private;
+    constructor(options: TimeZoneServiceOptions);
+    preference(): TimeZonePreference;
+    resolved(): string;
+    start(): void;
+    refresh(): void;
+    setPreference(pref: TimeZonePreference): void;
+    subscribe(listener: TimeZoneListener): () => void;
+    dispose(): void;
+}
+```
+
+## dist/i18n/time-zone.d.ts
+
+Exported as `@sinemacula/foundation/i18n/time-zone`.
+
+```ts
+export type TimeZonePreference = "system" | (string & {});
+export declare const TIME_ZONE_STORAGE_KEY = "timeZone";
+export declare function resolveTimeZone(zone: string): string;
 ```
 
 ## dist/logging/logger.d.ts
