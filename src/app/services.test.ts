@@ -26,11 +26,13 @@ import {
     installRealtime,
     installReporting,
     installStorage,
+    installTimeZone,
     installToasts,
     logger,
     realtime,
     reporting,
     resetFoundationServices,
+    timeZone,
     toasts,
 } from './services';
 import * as services from './services';
@@ -41,6 +43,7 @@ import type { DeepReadonly } from '../config/config-repository';
 import { ConfigRepository } from '../config/config-repository';
 import { StaticFeatureFlags } from '../feature-flags/static-feature-flags';
 import type { HttpClient } from '../http/http-client';
+import type { TimeZoneService } from '../i18n/time-zone-service';
 import { NullLogger } from '../logging/null-logger';
 import type { RealtimeConnection } from '../realtime/realtime-connection';
 import { NullErrorReporter } from '../reporting/null-error-reporter';
@@ -71,6 +74,11 @@ function createConfirmerStub(): Confirmer {
 /** Build an inert colour-scheme service stand-in. */
 function createColorSchemeStub(): ColorSchemeService {
     return { dispose: () => undefined } as unknown as ColorSchemeService;
+}
+
+/** Build an inert time-zone service stand-in. */
+function createTimeZoneStub(): TimeZoneService {
+    return { dispose: () => undefined } as unknown as TimeZoneService;
 }
 
 /** Build an inert realtime connection stand-in. */
@@ -287,6 +295,19 @@ const serviceCases: readonly ServiceCase[] = [
             return service;
         },
         accessor: colorScheme,
+    },
+    {
+        accessorName: 'timeZone',
+        installer: installTimeZone,
+        message: 'time zone service accessed before initialisation',
+        install: () => {
+            const service = createTimeZoneStub();
+
+            installTimeZone(service);
+
+            return service;
+        },
+        accessor: timeZone,
     },
     {
         accessorName: 'realtime',

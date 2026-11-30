@@ -7,7 +7,8 @@
 
 /**
  * Raised when a locale cannot be activated, such as an unknown locale or a
- * module name colliding with a shared top-level translation key.
+ * module name colliding with a shared top-level translation key, or when a time
+ * zone is not one the runtime can use.
  */
 export class I18nError extends Error {
     constructor(message: string, options?: ErrorOptions) {
