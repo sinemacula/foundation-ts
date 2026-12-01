@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/sinemacula/foundation-ts/compare/v0.4.0...v0.5.0) (2026-12-01)
+
+
+### Features
+
+* **i18n:** add format preferences and a numeric date codec ([#85](https://github.com/sinemacula/foundation-ts/issues/85)) ([17663af](https://github.com/sinemacula/foundation-ts/commit/17663af6e6cc95e599b094e8342bb2509608913e))
+
 ## [0.4.0](https://github.com/sinemacula/foundation-ts/compare/v0.3.0...v0.4.0) (2026-11-30)
 
 
