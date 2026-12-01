@@ -29,6 +29,21 @@ function shape(overrides: Partial<NumericDateShape> = {}): NumericDateShape {
 }
 
 /**
+ * Copy entries with one index left as a hole.
+ */
+function sparse(entries: readonly string[], hole: number): string[] {
+    const copy = new Array<string>(entries.length);
+
+    entries.forEach((entry, index) => {
+        if (index !== hole) {
+            copy[index] = entry;
+        }
+    });
+
+    return copy;
+}
+
+/**
  * Build formatted parts from comma-separated "type value" pairs.
  */
 function parts(spec: string): Intl.DateTimeFormatPart[] {
@@ -138,17 +153,19 @@ describe('numeric-date', () => {
         );
 
         it.each([
-            ['an unknown part', 'day 4, month 3, year 2026, era AD'],
-            ['a repeated field', 'day 4, day 4, month 3, year 2026'],
+            ['an unknown part', 'day 4, literal /, month 3, literal /, year 2026, era AD'],
+            ['a repeated field', 'day 4, literal /, day 4, literal /, month 3, literal /, year 2026'],
             ['a missing field', 'day 4, literal /, month 3'],
-            ['a non-numeric field', 'day 4, month Mar, year 2026'],
-            ['a field naming another value', 'day 4, month 4, year 2026'],
-            ['a three-digit day', 'day 004, month 3, year 2026'],
-            ['a three-digit month', 'day 4, month 003, year 2026'],
-            ['a two-digit year', 'day 4, month 3, year 26'],
-            ['a zero-padded year', 'day 4, month 3, year 02026'],
-            ['a signed field', 'day +4, month 3, year 2026'],
-            ['a decimal field', 'day 4.0, month 3, year 2026'],
+            ['a non-numeric field', 'day 4, literal /, month Mar, literal /, year 2026'],
+            ['a field naming another value', 'day 4, literal /, month 4, literal /, year 2026'],
+            ['a three-digit day', 'day 004, literal /, month 3, literal /, year 2026'],
+            ['a three-digit month', 'day 4, literal /, month 003, literal /, year 2026'],
+            ['a two-digit year', 'day 4, literal /, month 3, literal /, year 26'],
+            ['a zero-padded year', 'day 4, literal /, month 3, literal /, year 02026'],
+            ['a signed field', 'day +4, literal /, month 3, literal /, year 2026'],
+            ['a decimal field', 'day 4.0, literal /, month 3, literal /, year 2026'],
+            ['fields with nothing between them', 'day 4, month 3, literal /, year 2026'],
+            ['a digit in a literal', 'day 4, literal 1, month 3, literal /, year 2026'],
         ])('rejects an auto pattern with %s', (_, spec) => {
             vi.spyOn(Intl.DateTimeFormat.prototype, 'formatToParts').mockReturnValue(parts(spec));
 
@@ -364,6 +381,16 @@ describe('numeric-date', () => {
             ['a month width of 0', shape({ monthDigits: 0 as 2 })],
             ['nine digits', shape({ digits: ASCII.slice(1) })],
             ['eleven digits', shape({ digits: [...Array.from('٠١٢٣٤٥٦٧٨٩'), '٠'] })],
+            ['a missing digit', shape({ digits: sparse(ASCII, 0) })],
+            ['a non-string digit', shape({ digits: [0, ...ASCII.slice(1)] as unknown as string[] })],
+            [
+                'a missing literal',
+                shape({ literals: sparse(['', '/', '/', ''], 3) as unknown as NumericDateShape['literals'] }),
+            ],
+            ['an empty separator', shape({ literals: ['', '/', '', ''] })],
+            ['a separator of bidirectional marks only', shape({ literals: ['', '\u200F', '/', ''] })],
+            ['an ASCII digit in a literal', shape({ literals: ['', '/', '/', ' 1'] })],
+            ['a locale digit in a literal', shape({ digits: Array.from('٠١٢٣٤٥٦٧٨٩'), literals: ['٣', '/', '/', ''] })],
             ['repeated digits', shape({ digits: ['0', ...ASCII.slice(0, 9)] })],
             ['a two-symbol digit', shape({ digits: ['00', ...ASCII.slice(1)] })],
             ['a misplaced ASCII digit', shape({ digits: ['1', '0', ...ASCII.slice(2)] })],

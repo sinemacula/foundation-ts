@@ -219,7 +219,11 @@ function autoShape(locale: string, formatter: Intl.DateTimeFormat, digits: strin
         order += field.charAt(0);
     }
 
-    if (!ORDERS.includes(order) || widths.year !== 4 || widths.month > 2 || widths.day > 2) {
+    if (!ORDERS.includes(order) || !isLiteralSet(literals, digits)) {
+        throw unsupported;
+    }
+
+    if (widths.year !== 4 || widths.month > 2 || widths.day > 2) {
         throw unsupported;
     }
 
@@ -236,26 +240,60 @@ function autoShape(locale: string, formatter: Intl.DateTimeFormat, digits: strin
  * Reject a shape that was not resolved here and cannot be written or read.
  */
 function assertShape(shape: NumericDateShape): void {
-    const literals = shape.literals.length === 4 && shape.literals.every(literal => typeof literal === 'string');
     const widths = [shape.dayDigits, shape.monthDigits].every(width => width === 1 || width === 2);
 
-    if (!ORDERS.includes(shape.order) || !literals || !widths || !isDigitSet(shape.digits)) {
+    if (
+        !ORDERS.includes(shape.order) ||
+        !widths ||
+        !isDigitSet(shape.digits) ||
+        !isLiteralSet(shape.literals, shape.digits)
+    ) {
         throw new I18nError('Malformed numeric date shape');
     }
 }
 
 /**
- * Determine whether ten strings are distinct single code points, any ASCII
+ * Determine whether ten entries are distinct single code points, any ASCII
  * digit among them standing for its own value.
  */
 function isDigitSet(digits: readonly string[]): boolean {
-    return (
-        digits.length === 10 &&
-        new Set(digits).size === 10 &&
-        digits.every((digit, value) => {
-            return Array.from(digit).length === 1 && (!ASCII_DIGITS.includes(digit) || digit === String(value));
-        })
-    );
+    const entries: unknown[] = Array.from(digits);
+
+    return entries.length === 10 && new Set(entries).size === 10 && entries.every(isDigit);
+}
+
+/**
+ * Determine whether an entry is one code point that, when an ASCII digit,
+ * stands for its own value.
+ */
+function isDigit(digit: unknown, value: number): boolean {
+    if (typeof digit !== 'string' || Array.from(digit).length !== 1) {
+        return false;
+    }
+
+    return !ASCII_DIGITS.includes(digit) || digit === String(value);
+}
+
+/**
+ * Determine whether four literals keep the fields apart: digit-free text, the
+ * two between fields not empty once normalised.
+ */
+function isLiteralSet(literals: readonly string[], digits: readonly string[]): boolean {
+    const entries: unknown[] = Array.from(literals);
+
+    return entries.length === 4 && entries.every((literal, index) => isLiteral(literal, digits, index % 3 !== 0));
+}
+
+/**
+ * Determine whether an entry is digit-free text, and not empty once normalised
+ * when it separates two fields.
+ */
+function isLiteral(literal: unknown, digits: readonly string[], separates: boolean): boolean {
+    if (typeof literal !== 'string' || (separates && normalise(literal) === '')) {
+        return false;
+    }
+
+    return Array.from(literal).every(symbol => !ASCII_DIGITS.includes(symbol) && !digits.includes(symbol));
 }
 
 /**
