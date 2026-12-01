@@ -27,12 +27,14 @@ import {
     installReporting,
     installStorage,
     installTimeZone,
+    installFormatPreferences,
     installToasts,
     logger,
     realtime,
     reporting,
     resetFoundationServices,
     timeZone,
+    formatPreferences,
     toasts,
 } from './services';
 import * as services from './services';
@@ -43,6 +45,7 @@ import type { DeepReadonly } from '../config/config-repository';
 import { ConfigRepository } from '../config/config-repository';
 import { StaticFeatureFlags } from '../feature-flags/static-feature-flags';
 import type { HttpClient } from '../http/http-client';
+import type { FormatPreferencesService } from '../i18n/format-preferences-service';
 import type { TimeZoneService } from '../i18n/time-zone-service';
 import { NullLogger } from '../logging/null-logger';
 import type { RealtimeConnection } from '../realtime/realtime-connection';
@@ -79,6 +82,11 @@ function createColorSchemeStub(): ColorSchemeService {
 /** Build an inert time-zone service stand-in. */
 function createTimeZoneStub(): TimeZoneService {
     return { dispose: () => undefined } as unknown as TimeZoneService;
+}
+
+/** Build an inert format preferences service stand-in. */
+function createFormatPreferencesStub(): FormatPreferencesService {
+    return { preferences: () => undefined } as unknown as FormatPreferencesService;
 }
 
 /** Build an inert realtime connection stand-in. */
@@ -308,6 +316,19 @@ const serviceCases: readonly ServiceCase[] = [
             return service;
         },
         accessor: timeZone,
+    },
+    {
+        accessorName: 'formatPreferences',
+        installer: installFormatPreferences,
+        message: 'format preferences service accessed before initialisation',
+        install: () => {
+            const service = createFormatPreferencesStub();
+
+            installFormatPreferences(service);
+
+            return service;
+        },
+        accessor: formatPreferences,
     },
     {
         accessorName: 'realtime',

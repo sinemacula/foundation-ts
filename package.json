@@ -142,6 +142,14 @@
             "types": "./dist/http/token-refresh-coordinator.d.ts",
             "default": "./dist/http/token-refresh-coordinator.js"
         },
+        "./i18n/format-preferences": {
+            "types": "./dist/i18n/format-preferences.d.ts",
+            "default": "./dist/i18n/format-preferences.js"
+        },
+        "./i18n/format-preferences-service": {
+            "types": "./dist/i18n/format-preferences-service.d.ts",
+            "default": "./dist/i18n/format-preferences-service.js"
+        },
         "./i18n/i18n-error": {
             "types": "./dist/i18n/i18n-error.d.ts",
             "default": "./dist/i18n/i18n-error.js"
@@ -149,6 +157,10 @@
         "./i18n/locale-service": {
             "types": "./dist/i18n/locale-service.d.ts",
             "default": "./dist/i18n/locale-service.js"
+        },
+        "./i18n/numeric-date": {
+            "types": "./dist/i18n/numeric-date.d.ts",
+            "default": "./dist/i18n/numeric-date.js"
         },
         "./i18n/time-zone": {
             "types": "./dist/i18n/time-zone.d.ts",
