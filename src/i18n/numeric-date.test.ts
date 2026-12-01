@@ -29,6 +29,14 @@ function shape(overrides: Partial<NumericDateShape> = {}): NumericDateShape {
 }
 
 /**
+ * Read every space separator as a space, since runtimes differ in which one a
+ * locale uses.
+ */
+function spaced(text: string): string {
+    return text.replace(/\p{Zs}/gu, ' ');
+}
+
+/**
  * Copy entries with one index left as a hole.
  */
 function sparse(entries: readonly string[], hole: number): string[] {
@@ -71,11 +79,13 @@ describe('numeric-date', () => {
             ['en-US', 'mdy', ['', '/', '/', ''], 1, 1],
             ['es-US', 'dmy', ['', '/', '/', ''], 1, 1],
             ['en-GB', 'dmy', ['', '/', '/', ''], 2, 2],
-            ['bg', 'dmy', ['', '.', '.', '\u202Fг.'], 1, 2],
+            ['bg', 'dmy', ['', '.', '.', ' г.'], 1, 2],
             ['ko', 'ymd', ['', '. ', '. ', '.'], 1, 1],
             ['sv', 'ymd', ['', '-', '-', ''], 2, 2],
         ])('takes the %s shape from the runtime under auto', (locale, order, literals, dayDigits, monthDigits) => {
-            expect(resolveNumericDateShape(locale, 'auto')).toEqual({
+            const resolved = resolveNumericDateShape(locale, 'auto');
+
+            expect({ ...resolved, literals: resolved.literals.map(spaced) }).toEqual({
                 order,
                 literals,
                 dayDigits,
@@ -223,13 +233,13 @@ describe('numeric-date', () => {
             ['en-US', '3/4/2026'],
             ['en-GB', '04/03/2026'],
             ['de', '4.3.2026'],
-            ['bg', '4.03.2026\u202Fг.'],
+            ['bg', '4.03.2026 г.'],
             ['hu', '2026. 03. 04.'],
             ['ja', '2026/3/4'],
             ['ar-EG', '٤‏/٣‏/٢٠٢٦'],
             ['ne', '२०२६-०३-०४'],
         ])('writes %s under auto', (locale, expected) => {
-            expect(format(locale)).toBe(expected);
+            expect(spaced(format(locale))).toBe(expected);
         });
 
         it.each([
