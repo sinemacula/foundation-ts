@@ -163,6 +163,7 @@ import type { AnalyticsTracker } from "../analytics/analytics-tracker.js";
 import type { ConfigRepository, DeepReadonly } from "../config/config-repository.js";
 import type { FeatureFlags } from "../feature-flags/feature-flags.js";
 import type { HttpClient } from "../http/http-client.js";
+import type { FormatPreferencesService } from "../i18n/format-preferences-service.js";
 import type { TimeZoneService } from "../i18n/time-zone-service.js";
 import type { Logger } from "../logging/logger.js";
 import type { Confirmer } from "../notifications/confirmer.js";
@@ -194,6 +195,8 @@ export declare function installColorScheme(instance: ColorSchemeService): void;
 export declare function colorScheme(): ColorSchemeService;
 export declare function installTimeZone(instance: TimeZoneService): void;
 export declare function timeZone(): TimeZoneService;
+export declare function installFormatPreferences(instance: FormatPreferencesService): void;
+export declare function formatPreferences(): FormatPreferencesService;
 export declare function installRealtime(instance: RealtimeConnection): void;
 export declare function realtime(): RealtimeConnection;
 export declare function resetFoundationServices(): void;
@@ -678,6 +681,51 @@ export declare class TokenRefreshCoordinator<T = boolean> {
 }
 ```
 
+## dist/i18n/format-preferences-service.d.ts
+
+Exported as `@sinemacula/foundation/i18n/format-preferences-service`.
+
+```ts
+import { type FormatPreferences } from "./format-preferences.js";
+import type { KeyValueStorage } from "../storage/key-value-storage.js";
+export type FormatPreferencesListener = (preferences: FormatPreferences) => void;
+export interface FormatPreferencesServiceOptions {
+    readonly storage: KeyValueStorage;
+    readonly storageKey?: string;
+    readonly onError?: (error: unknown) => void;
+}
+export declare class FormatPreferencesService {
+    #private;
+    constructor(options: FormatPreferencesServiceOptions);
+    preferences(): FormatPreferences;
+    update(patch: Partial<FormatPreferences>): void;
+    subscribe(listener: FormatPreferencesListener): () => void;
+}
+```
+
+## dist/i18n/format-preferences.d.ts
+
+Exported as `@sinemacula/foundation/i18n/format-preferences`.
+
+```ts
+export type HourCyclePreference = "auto" | "h12" | "h23";
+export type NumericDateOrder = "mdy" | "dmy" | "ymd";
+export type NumericDateSeparator = "/" | "." | "-";
+export interface NumericDateFormat {
+    readonly order: NumericDateOrder;
+    readonly separator: NumericDateSeparator;
+}
+export type NumericDatePreference = "auto" | NumericDateFormat;
+export interface FormatPreferences {
+    readonly hourCycle: HourCyclePreference;
+    readonly numericDate: NumericDatePreference;
+}
+export declare const FORMAT_PREFERENCES_STORAGE_KEY = "formatPreferences";
+export declare const DEFAULT_FORMAT_PREFERENCES: FormatPreferences;
+export declare function isHourCyclePreference(value: unknown): value is HourCyclePreference;
+export declare function isNumericDatePreference(value: unknown): value is NumericDatePreference;
+```
+
 ## dist/i18n/i18n-error.d.ts
 
 Exported as `@sinemacula/foundation/i18n/i18n-error`.
@@ -707,6 +755,35 @@ export declare class LocaleService {
     match(candidate: string): string | null;
     persist(locale: string): void;
 }
+```
+
+## dist/i18n/numeric-date.d.ts
+
+Exported as `@sinemacula/foundation/i18n/numeric-date`.
+
+```ts
+import { type NumericDatePreference } from "./format-preferences.js";
+export type NumericDateFieldOrder = "mdy" | "dmy" | "ymd" | "ydm" | "myd" | "dym";
+export interface CalendarDate {
+    readonly year: number;
+    readonly month: number;
+    readonly day: number;
+}
+export interface NumericDateShape {
+    readonly order: NumericDateFieldOrder;
+    readonly literals: readonly [
+        string,
+        string,
+        string,
+        string
+    ];
+    readonly dayDigits: 1 | 2;
+    readonly monthDigits: 1 | 2;
+    readonly digits: readonly string[];
+}
+export declare function resolveNumericDateShape(locale: string, pref: NumericDatePreference): NumericDateShape;
+export declare function formatNumericDate(date: CalendarDate, shape: NumericDateShape): string;
+export declare function parseNumericDate(text: string, shape: NumericDateShape): CalendarDate | null;
 ```
 
 ## dist/i18n/time-zone-service.d.ts

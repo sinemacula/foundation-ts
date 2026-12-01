@@ -32,7 +32,7 @@ platform-specific arrives through a port.
 | `src/connectivity/`  | The connectivity-observation contract each platform adapts                                                         | `ConnectivityMonitor`     |
 | `src/feature-flags/` | Resolves feature flags through a swappable provider (static adapter included)                                      | `FeatureFlags`            |
 | `src/http/`          | HTTP client: a fetch adapter behind a port, a typed error hierarchy, and bearer-token attach + refresh-and-retry   | `HttpClient`              |
-| `src/i18n/`          | Locale and time-zone preferences: detection, persistence and negotiation, free of any rendering library            | `LocaleService`           |
+| `src/i18n/`          | Locale, time-zone and format preferences plus a numeric date codec, free of any rendering library                  | `LocaleService`           |
 | `src/logging/`       | A minimal logging port with console and no-op adapters                                                             | `Logger`                  |
 | `src/notifications/` | The toast and confirm-dialog ports each platform's notification services implement                                 | `Toaster` / `Confirmer`   |
 | `src/query/`         | Resource queries: the `ApiQuery` builder, a typed filter DSL, envelope mapping and `ResourceClient`                | `ResourceClient`          |
@@ -183,12 +183,12 @@ exports the registries behind these rules for other transport adapters, and `sup
 
 ### Contained failures
 
-`StaticFeatureFlags`, `ColorSchemeService`, `TimeZoneService` and `installPageTracking` take an optional `onError` sink,
-as `WebSocketConnection` does: a synchronous throw from a change handler, listener, tracker or breadcrumb trail goes to
-the sink and never stops the others or reaches the caller. Flag-change handlers and preference listeners follow the
-realtime registration rules: each subscribe is its own registration, a change reaches the handlers registered when it
-was made, and a change made from a handler is delivered after the current one. Page tracking records only completed
-navigations, by path: query strings and hashes never reach the tracker or the trail.
+`StaticFeatureFlags`, `ColorSchemeService`, `TimeZoneService`, `FormatPreferencesService` and `installPageTracking` take
+an optional `onError` sink, as `WebSocketConnection` does: a synchronous throw from a change handler, listener, tracker
+or breadcrumb trail goes to the sink and never stops the others or reaches the caller. Flag-change handlers and
+preference listeners follow the realtime registration rules: each subscribe is its own registration, a change reaches
+the handlers registered when it was made, and a change made from a handler is delivered after the current one. Page
+tracking records only completed navigations, by path: query strings and hashes never reach the tracker or the trail.
 
 ### Time zones
 
@@ -202,6 +202,30 @@ state, so apply `resolved()` when wiring.
 
 An account's zone stays with the app, as the locale does: the account zone, then the device preference, then the system
 zone. Apply it over `resolved()`, never through `setPreference()`, which would overwrite the device's choice.
+
+### Format preferences
+
+`FormatPreferencesService` holds the clock (`auto`, `h12` or `h23`) and the numeric date format (`auto`, or an explicit
+`{ order, separator }`) as one JSON snapshot under `formatPreferences`. `update()` takes a partial patch, throws an
+`I18nError` for an unknown key or value, and notifies listeners when the snapshot changed. `auto` is stored as `auto`,
+never as what it resolved to. A stored value this version does not know reads as `auto` and, like any unknown key,
+survives updates to the other preference. Apps choose which combinations to offer and how to label them; labels are
+never stored. Apply an explicit clock as the Intl `hourCycle` option with `hour12` removed, since `hour12` wins.
+
+`resolveNumericDateShape(locale, pref)` turns a preference into a shape: the field order, the text around the fields,
+the minimum day and month widths, and the locale's digits. Under `auto` it reads all of these from what the runtime
+renders, so results follow the runtime's locale data. `formatNumericDate()` and `parseNumericDate()` work on a Gregorian
+`{ year, month, day }` with no time zone, from year 1 to 9999: reduce a timestamp to its date in the zone you choose
+first. Parsing follows the shape exactly once bidirectional marks are dropped and space separators read as spaces. It
+takes one or two-digit days and months, a four-digit year, and locale or ASCII digits, and returns `null` for anything
+else, including impossible dates. It never guesses another order or pivots a two-digit year.
+
+```ts
+const shape = resolveNumericDateShape(locale, formatPreferences().preferences().numericDate);
+
+formatNumericDate({ year: 2026, month: 3, day: 4 }, shape); // en-US "3/4/2026", en-GB "04/03/2026"
+parseNumericDate(input, shape); // { year, month, day } or null
+```
 
 ### Adapter contracts
 

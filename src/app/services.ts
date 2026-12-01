@@ -9,6 +9,7 @@ import type { AnalyticsTracker } from '../analytics/analytics-tracker';
 import type { ConfigRepository, DeepReadonly } from '../config/config-repository';
 import type { FeatureFlags } from '../feature-flags/feature-flags';
 import type { HttpClient } from '../http/http-client';
+import type { FormatPreferencesService } from '../i18n/format-preferences-service';
 import type { TimeZoneService } from '../i18n/time-zone-service';
 import type { Logger } from '../logging/logger';
 import type { Confirmer } from '../notifications/confirmer';
@@ -30,6 +31,7 @@ const loggerHolder = createServiceHolder<Logger>('logger');
 const featureFlagsHolder = createServiceHolder<FeatureFlags>('feature-flag adapter');
 const colorSchemeHolder = createServiceHolder<ColorSchemeService>('colour scheme service');
 const timeZoneHolder = createServiceHolder<TimeZoneService>('time zone service');
+const formatPreferencesHolder = createServiceHolder<FormatPreferencesService>('format preferences service');
 const realtimeHolder = createServiceHolder<RealtimeConnection>('realtime connection');
 
 const baseHolders = [
@@ -44,6 +46,7 @@ const baseHolders = [
     featureFlagsHolder,
     colorSchemeHolder,
     timeZoneHolder,
+    formatPreferencesHolder,
     realtimeHolder,
 ] as const;
 
@@ -230,6 +233,22 @@ export function installTimeZone(instance: TimeZoneService): void {
  */
 export function timeZone(): TimeZoneService {
     return timeZoneHolder.resolve();
+}
+
+/**
+ * Install the format preferences service. Called once at boot.
+ */
+export function installFormatPreferences(instance: FormatPreferencesService): void {
+    formatPreferencesHolder.install(instance);
+}
+
+/**
+ * The active format preferences service.
+ *
+ * @throws {SupportError} when called before {@link installFormatPreferences}
+ */
+export function formatPreferences(): FormatPreferencesService {
+    return formatPreferencesHolder.resolve();
 }
 
 /**
