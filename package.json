@@ -421,7 +421,7 @@
     },
     "devDependencies": {
         "@arethetypeswrong/cli": "^0.18.5",
-        "@sinemacula/coding-standards": "^1.32.0",
+        "@sinemacula/coding-standards": "^1.32.1",
         "@stryker-mutator/core": "^10.1.1",
         "@stryker-mutator/vitest-runner": "^10.1.1",
         "@types/node": "^25.9.3",
