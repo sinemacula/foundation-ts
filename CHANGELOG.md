@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/sinemacula/foundation-ts/compare/v0.5.0...v0.6.0) (2026-12-30)
+
+
+### Bug Fixes
+
+* **deps:** take the minimatch release that fixes CVE-2026-162207 ([#114](https://github.com/sinemacula/foundation-ts/issues/114)) ([0df5ae8](https://github.com/sinemacula/foundation-ts/commit/0df5ae86634f99931cb8a6a5d160d2d2423b7ecf))
+
 ## [0.5.0](https://github.com/sinemacula/foundation-ts/compare/v0.4.0...v0.5.0) (2026-12-01)
 
 
