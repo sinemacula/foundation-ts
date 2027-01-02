@@ -27,7 +27,14 @@ import {
     replaceAccessToken,
     sessionIdentity,
 } from './session-core';
-import type { SessionClearResult, SessionPersistence, SessionSaveResult, SessionSnapshot } from './session-persistence';
+import type {
+    PersistedSession,
+    SessionClearResult,
+    SessionPersistence,
+    SessionSaveResult,
+    SessionSnapshot,
+    SessionVersion,
+} from './session-persistence';
 import type { SessionState } from './session-state';
 import type { SessionTokens } from './session-tokens';
 import { FakeAuthServer } from './test-support/fake-auth-server';
@@ -36,7 +43,17 @@ import { FakeAuthServer } from './test-support/fake-auth-server';
 type Who = 'a' | 'b';
 
 /** A transition one context can make. */
-type Operation = 'hydrate' | 'alice' | 'bob' | 'refused' | 'refresh' | 'stepUp' | 'logout' | 'clear' | 'rehydrate';
+type Operation =
+    | 'hydrate'
+    | 'alice'
+    | 'bob'
+    | 'refused'
+    | 'refresh'
+    | 'stepUp'
+    | 'unsavedStepUp'
+    | 'logout'
+    | 'clear'
+    | 'rehydrate';
 
 /** A generated step. */
 interface Step {
@@ -86,7 +103,7 @@ interface Party {
     readonly context: SessionCoreContext;
 }
 
-const REFRESH_TOKEN_SESSION = /^refresh-(s\d+)-/u;
+const REFRESH_TOKEN = /^refresh-(s\d+)-(\d+)$/u;
 
 const CREDENTIALS: Readonly<Record<'alice' | 'bob' | 'refused', PasswordCredentials>> = {
     alice: { email: 'alice@example.com', password: 'secret' },
@@ -139,6 +156,12 @@ class World {
 
     /** Whether the contexts are told of each other's writes. */
     readonly #notified: boolean;
+
+    /** The access tokens whose next save fails. */
+    readonly #failing = new Set<string>();
+
+    /** The access tokens whose save failed. */
+    readonly #unsaved = new Set<string>();
 
     /** The clock. */
     #now = 0;
@@ -228,7 +251,8 @@ class World {
                 this.#start(rehydrateSessionUser(state, context));
                 break;
             case 'stepUp':
-                this.#start(this.#stepUp(who));
+            case 'unsavedStepUp':
+                this.#start(this.#stepUp(who, operation === 'unsavedStepUp'));
                 break;
             default:
                 this.#start(loginWithCredentials(state, context, CREDENTIALS[operation]));
@@ -257,8 +281,8 @@ class World {
     /**
      * Assert what holds once the world has settled: revisions only grow, every
      * context holds the stored session, none after an ending sign-out or clear,
-     * users and tokens belong to their sessions, no session was revoked for
-     * reuse, and no transition rejected.
+     * users and tokens belong to their sessions, every refresh token is
+     * current, no session was revoked for reuse, and no transition rejected.
      */
     async expectSettled(last: Ending | null): Promise<void> {
         const stored = await this.stored();
@@ -277,8 +301,23 @@ class World {
 
         this.expectUsersOwnTheirSessions();
         this.expectTokensShareTheirSession();
+        this.expectRefreshTokensCurrent();
         expect(this.server.sessions().filter(session => session.revoked === 'rotation_reuse')).toStrictEqual([]);
         expect(this.failures).toStrictEqual([]);
+    }
+
+    /**
+     * Assert every context holds the stored refresh token, and the stored
+     * access token or one whose save failed.
+     */
+    async expectConverged(): Promise<void> {
+        const stored = await this.stored();
+        const tokens = stored.session?.tokens ?? null;
+
+        for (const { state } of Object.values(this.parties)) {
+            expect(state.refreshToken).toBe(tokens?.refreshToken ?? null);
+            expect([tokens?.accessToken ?? null, ...this.#unsaved]).toContain(state.accessToken);
+        }
     }
 
     /**
@@ -311,9 +350,26 @@ class World {
     expectTokensShareTheirSession(): void {
         for (const { state } of Object.values(this.parties)) {
             if (state.refreshToken !== null) {
-                expect(this.server.issuerOf(state.accessToken)?.id).toBe(
-                    REFRESH_TOKEN_SESSION.exec(state.refreshToken)?.[1],
-                );
+                expect(this.server.issuerOf(state.accessToken)?.id).toBe(REFRESH_TOKEN.exec(state.refreshToken)?.[1]);
+            }
+        }
+    }
+
+    /**
+     * Assert every refresh token held names a session the server issued and,
+     * while that session is live, its current rotation.
+     */
+    expectRefreshTokensCurrent(): void {
+        for (const { state } of Object.values(this.parties)) {
+            if (state.refreshToken !== null) {
+                const [, id = '', rotation] = REFRESH_TOKEN.exec(state.refreshToken) ?? [];
+                const session = this.server.session(id);
+
+                expect(session).toBeDefined();
+
+                if (session?.revoked === null) {
+                    expect(Number(rotation)).toBe(session.rotation);
+                }
             }
         }
     }
@@ -330,8 +386,10 @@ class World {
      * identity is read first, the bearer only as the confirmation is sent, as a
      * late interceptor attaches it, and the token installed a turn later. A
      * refused confirmation ends quietly; a rejected installation is recorded.
+     *
+     * @param unsaved - whether the first save of the issued token fails
      */
-    async #stepUp(who: Who): Promise<void> {
+    async #stepUp(who: Who, unsaved: boolean): Promise<void> {
         const { state, context } = this.parties[who];
         const session = sessionIdentity(state);
         let issued: Pick<SessionTokens, 'accessToken' | 'expiresAtEpochMs'>;
@@ -342,6 +400,10 @@ class World {
             issued = this.server.stepUp(state.accessToken);
         } catch {
             return;
+        }
+
+        if (unsaved) {
+            this.#failing.add(issued.accessToken);
         }
 
         await this.#turn(`${who} install`);
@@ -382,7 +444,7 @@ class World {
         const persistence = this.#persistence;
         const scheduled: SessionPersistence = {
             load: () => this.#turn(`${who} load`).then(() => persistence.load()),
-            saveIf: (expected, session) => this.#turn(`${who} save`).then(() => persistence.saveIf(expected, session)),
+            saveIf: (expected, session) => this.#turn(`${who} save`).then(() => this.#save(expected, session)),
             clearIf: expected => this.#turn(`${who} clear`).then(() => persistence.clearIf(expected)),
         };
 
@@ -395,6 +457,22 @@ class World {
             saveIf: (expected, session) => scheduled.saveIf(expected, session).then(result => this.#tell(who, result)),
             clearIf: expected => scheduled.clearIf(expected).then(result => this.#tell(who, result)),
         };
+    }
+
+    /**
+     * Save to the shared persistence, unless this is the save of an access
+     * token whose next save fails.
+     */
+    #save(expected: SessionVersion, session: PersistedSession): Promise<SessionSaveResult> {
+        const { accessToken } = session.tokens;
+
+        if (this.#failing.delete(accessToken)) {
+            this.#unsaved.add(accessToken);
+
+            return Promise.reject(new Error('quota'));
+        }
+
+        return this.#persistence.saveIf(expected, session);
     }
 
     /**
@@ -443,6 +521,17 @@ function repeat(operation: Operation, times: number): Operation[] {
 }
 
 /**
+ * Hydrate both contexts and let everything settle, round after round.
+ */
+async function catchUp(world: World, rounds: number): Promise<void> {
+    for (let round = 0; round < rounds; round += 1) {
+        world.run('a', 'hydrate');
+        world.run('b', 'hydrate');
+        await world.drain();
+    }
+}
+
+/**
  * Let pending callbacks run, so the effects they schedule reach the scheduler.
  */
 async function settle(): Promise<void> {
@@ -453,28 +542,33 @@ async function settle(): Promise<void> {
 
 const who = fc.constantFrom<Who>('a', 'b');
 
-const command: fc.Arbitrary<Command> = fc.oneof(
-    {
-        weight: 9,
-        arbitrary: fc.record({
-            who,
-            operation: fc.constantFrom<Operation>(
-                ...repeat('hydrate', 3),
-                ...repeat('alice', 3),
-                ...repeat('bob', 3),
-                ...repeat('refused', 2),
-                ...repeat('refresh', 5),
-                ...repeat('stepUp', 2),
-                ...repeat('rehydrate', 2),
-                'logout',
-                'clear',
-            ),
-            pause: fc.nat(6),
-        }),
-    },
-    { weight: 1, arbitrary: fc.record({ who: fc.constant('foreign' as const), pause: fc.nat(6) }) },
-    { weight: 2, arbitrary: fc.record({ who: fc.constant('clock' as const), pause: fc.nat(6) }) },
-);
+const OPERATIONS: readonly Operation[] = [
+    ...repeat('hydrate', 3),
+    ...repeat('alice', 3),
+    ...repeat('bob', 3),
+    ...repeat('refused', 2),
+    ...repeat('refresh', 5),
+    ...repeat('stepUp', 2),
+    ...repeat('rehydrate', 2),
+    'logout',
+    'clear',
+];
+
+const UNPERSISTED_OPERATIONS: readonly Operation[] = [...OPERATIONS, ...repeat('unsavedStepUp', 2)];
+
+/**
+ * Generate steps drawing each transition from the given operations.
+ */
+function commandOf(operations: readonly Operation[]): fc.Arbitrary<Command> {
+    return fc.oneof(
+        {
+            weight: 9,
+            arbitrary: fc.record({ who, operation: fc.constantFrom<Operation>(...operations), pause: fc.nat(6) }),
+        },
+        { weight: 1, arbitrary: fc.record({ who: fc.constant('foreign' as const), pause: fc.nat(6) }) },
+        { weight: 2, arbitrary: fc.record({ who: fc.constant('clock' as const), pause: fc.nat(6) }) },
+    );
+}
 
 const final: fc.Arbitrary<Ending | null> = fc.option(
     fc.record({ who, operation: fc.constantFrom('logout' as const, 'clear' as const) }),
@@ -483,14 +577,17 @@ const final: fc.Arbitrary<Ending | null> = fc.option(
 /**
  * A property over every generated world, its steps and its ending, checked once
  * they have played out.
+ *
+ * @param operations - the transitions the steps draw from
  */
 function everyWorld(
     options: WorldOptions,
     check: (world: World, last: Ending | null) => Promise<void>,
+    operations: readonly Operation[] = OPERATIONS,
 ): fc.IAsyncPropertyWithHooks<[fc.Scheduler, Command[], Ending | null, number, 'body' | 'cookie']> {
     return fc.asyncProperty(
         fc.scheduler(),
-        fc.array(command, { minLength: 2, maxLength: 16 }),
+        fc.array(commandOf(operations), { minLength: 2, maxLength: 16 }),
         final,
         fc.constantFrom(0, 30_000),
         fc.constantFrom('body' as const, 'cookie' as const),
@@ -507,12 +604,24 @@ describe('session state machine', () => {
     it('keeps its invariants under every generated interleaving', async () => {
         await fc.assert(
             everyWorld({}, async (world, last) => {
-                world.run('a', 'hydrate');
-                world.run('b', 'hydrate');
-                await world.drain();
+                await catchUp(world, 1);
                 await world.expectSettled(last);
             }),
             { seed: 20_261_117, numRuns: 5000 },
+        );
+    }, 60_000);
+
+    it('keeps its invariants when access-token replacements cannot be persisted', async () => {
+        await fc.assert(
+            everyWorld(
+                {},
+                async (world, last) => {
+                    await catchUp(world, 2);
+                    await world.expectSettled(last);
+                },
+                UNPERSISTED_OPERATIONS,
+            ),
+            { seed: 301, numRuns: 5000 },
         );
     }, 60_000);
 
@@ -520,6 +629,21 @@ describe('session state machine', () => {
         await fc.assert(
             everyWorld({ notified: true }, (world, last) => world.expectSettled(last)),
             { seed: 20_270_108, numRuns: 5000 },
+        );
+    }, 60_000);
+
+    it('brings every context to the stored session when access-token replacements cannot be persisted', async () => {
+        await fc.assert(
+            everyWorld(
+                { notified: true },
+                async (world, last) => {
+                    await world.expectConverged();
+                    await catchUp(world, 2);
+                    await world.expectSettled(last);
+                },
+                UNPERSISTED_OPERATIONS,
+            ),
+            { seed: 116, numRuns: 5000 },
         );
     }, 60_000);
 });
