@@ -5,7 +5,7 @@
  * @copyright   2026 Sine Macula Limited
  */
 
-import type { LoginResult, RefreshResult } from './session-outcomes';
+import type { LoginResult, PendingAuthentication, RefreshResult } from './session-outcomes';
 import type { SessionTokens } from './session-tokens';
 import type { SessionUser } from './session-user';
 
@@ -36,7 +36,11 @@ export interface PasswordCredentials {
  * while the session core holds its exchange lock, so none of them may trigger a
  * refresh.
  */
-export interface SessionApi<U extends SessionUser = SessionUser, C = PasswordCredentials> {
+export interface SessionApi<
+    U extends SessionUser = SessionUser,
+    C = PasswordCredentials,
+    P extends PendingAuthentication = PendingAuthentication,
+> {
     /**
      * Exchange credentials and a device fingerprint for a session.
      *
@@ -47,7 +51,7 @@ export interface SessionApi<U extends SessionUser = SessionUser, C = PasswordCre
      * @returns the issued tokens, or the pending session awaiting a further
      * step
      */
-    login(credentials: C, device: SessionDevice, refreshToken: string | null): Promise<LoginResult>;
+    login(credentials: C, device: SessionDevice, refreshToken: string | null): Promise<LoginResult<P>>;
 
     /**
      * Exchange the refresh credential for a new session. Implementations return
@@ -57,7 +61,7 @@ export interface SessionApi<U extends SessionUser = SessionUser, C = PasswordCre
      * @param refreshToken - the refresh token from the current session, or null
      * when none is held (as when the refresh credential travels in a cookie)
      */
-    refresh(refreshToken: string | null): Promise<RefreshResult>;
+    refresh(refreshToken: string | null): Promise<RefreshResult<P>>;
 
     /**
      * Invalidate the given session server-side, authenticating with its own

@@ -1460,7 +1460,7 @@ export declare function sanitiseRedirectTarget(target: unknown, loginPath: strin
 Exported as `@sinemacula/foundation/session/session-api`.
 
 ```ts
-import type { LoginResult, RefreshResult } from "./session-outcomes.js";
+import type { LoginResult, PendingAuthentication, RefreshResult } from "./session-outcomes.js";
 import type { SessionTokens } from "./session-tokens.js";
 import type { SessionUser } from "./session-user.js";
 export interface SessionDevice {
@@ -1471,9 +1471,9 @@ export interface PasswordCredentials {
     readonly email: string;
     readonly password: string;
 }
-export interface SessionApi<U extends SessionUser = SessionUser, C = PasswordCredentials> {
-    login(credentials: C, device: SessionDevice, refreshToken: string | null): Promise<LoginResult>;
-    refresh(refreshToken: string | null): Promise<RefreshResult>;
+export interface SessionApi<U extends SessionUser = SessionUser, C = PasswordCredentials, P extends PendingAuthentication = PendingAuthentication> {
+    login(credentials: C, device: SessionDevice, refreshToken: string | null): Promise<LoginResult<P>>;
+    refresh(refreshToken: string | null): Promise<RefreshResult<P>>;
     logout(tokens: SessionTokens): Promise<void>;
     currentUser(): Promise<U>;
 }
@@ -1486,21 +1486,21 @@ Exported as `@sinemacula/foundation/session/session-core`.
 ```ts
 import type { PasswordCredentials, SessionApi, SessionDevice } from "./session-api.js";
 import type { SessionLock } from "./session-lock.js";
-import type { LoginOutcome, RefreshOutcome } from "./session-outcomes.js";
+import type { LoginOutcome, PendingAuthentication, RefreshOutcome } from "./session-outcomes.js";
 import type { SessionPersistence } from "./session-persistence.js";
 import type { SessionState } from "./session-state.js";
 import type { SessionUser } from "./session-user.js";
-export interface SessionCoreContext<U extends SessionUser = SessionUser, C = PasswordCredentials> {
+export interface SessionCoreContext<U extends SessionUser = SessionUser, C = PasswordCredentials, P extends PendingAuthentication = PendingAuthentication> {
     readonly persistence: SessionPersistence;
-    readonly api: SessionApi<U, C>;
+    readonly api: SessionApi<U, C, P>;
     readonly device: () => SessionDevice;
     readonly createLineage: () => string;
     readonly exchangeLock?: SessionLock;
 }
 export declare function createInitialSessionState<U extends SessionUser = SessionUser>(): SessionState<U>;
 export declare function hydrateSession<U extends SessionUser, C>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C>): Promise<void>;
-export declare function loginWithCredentials<U extends SessionUser, C>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C>, credentials: C): Promise<LoginOutcome>;
-export declare function refreshSession<U extends SessionUser, C>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C>): Promise<RefreshOutcome>;
+export declare function loginWithCredentials<U extends SessionUser, C, P extends PendingAuthentication = PendingAuthentication>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C, P>, credentials: C): Promise<LoginOutcome<P>>;
+export declare function refreshSession<U extends SessionUser, C, P extends PendingAuthentication = PendingAuthentication>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C, P>): Promise<RefreshOutcome<P>>;
 export declare function logoutSession<U extends SessionUser, C>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C>): Promise<void>;
 export declare function clearSession<U extends SessionUser, C>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C>): Promise<void>;
 export declare function rehydrateSessionUser<U extends SessionUser, C>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C>): Promise<void>;
@@ -1539,19 +1539,19 @@ export interface PendingAuthentication {
 }
 export type RefreshFailureKind = "rejected" | "retryable" | "failed";
 export type RefreshRejectionReason = "missingCookie";
-export type LoginResult = {
+export type LoginResult<P extends PendingAuthentication = PendingAuthentication> = {
     readonly kind: "authenticated";
     readonly tokens: SessionTokens;
 } | {
     readonly kind: "interactionRequired";
-    readonly pending: PendingAuthentication;
+    readonly pending: P;
 };
-export type RefreshResult = {
+export type RefreshResult<P extends PendingAuthentication = PendingAuthentication> = {
     readonly kind: "refreshed";
     readonly tokens: SessionTokens;
 } | {
     readonly kind: "interactionRequired";
-    readonly pending: PendingAuthentication;
+    readonly pending: P;
 } | {
     readonly kind: "rejected";
     readonly error: unknown;
@@ -1560,19 +1560,19 @@ export type RefreshResult = {
     readonly kind: Exclude<RefreshFailureKind, "rejected">;
     readonly error: unknown;
 };
-export type LoginOutcome = {
+export type LoginOutcome<P extends PendingAuthentication = PendingAuthentication> = {
     readonly kind: "authenticated";
 } | {
     readonly kind: "interactionRequired";
-    readonly pending: PendingAuthentication;
+    readonly pending: P;
 } | {
     readonly kind: "superseded";
 };
-export type RefreshOutcome = {
+export type RefreshOutcome<P extends PendingAuthentication = PendingAuthentication> = {
     readonly kind: "refreshed";
 } | {
     readonly kind: "interactionRequired";
-    readonly pending: PendingAuthentication;
+    readonly pending: P;
 } | {
     readonly kind: "rejected";
     readonly error: unknown;
