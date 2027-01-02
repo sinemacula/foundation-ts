@@ -138,6 +138,10 @@
             "types": "./dist/http/module-http-contributions.d.ts",
             "default": "./dist/http/module-http-contributions.js"
         },
+        "./http/step-up-challenge": {
+            "types": "./dist/http/step-up-challenge.d.ts",
+            "default": "./dist/http/step-up-challenge.js"
+        },
         "./http/token-refresh-coordinator": {
             "types": "./dist/http/token-refresh-coordinator.d.ts",
             "default": "./dist/http/token-refresh-coordinator.js"

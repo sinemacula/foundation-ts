@@ -623,6 +623,108 @@ describe('FetchHttpClient - send and downloadResponse interceptors and 401 handl
     });
 });
 
+describe('FetchHttpClient - step-up challenges', () => {
+    const challenge = 'Bearer realm="api", error="insufficient_user_authentication", acr_values="urn:example:mfa"';
+
+    /**
+     * Build a 401 carrying a step-up challenge.
+     */
+    const stepUp = (): Response => new Response('', { status: 401, headers: { 'WWW-Authenticate': challenge } });
+
+    it.each([
+        ['get', (client: FetchHttpClient) => client.get('/payments')],
+        ['post', (client: FetchHttpClient) => client.post('/payments', { a: 1 })],
+        ['send', (client: FetchHttpClient) => client.send('DELETE', '/payments', { body: { a: 1 } })],
+        ['download', (client: FetchHttpClient) => client.download('/payments')],
+        ['downloadResponse', (client: FetchHttpClient) => client.downloadResponse('/payments')],
+    ] as const)('rejects a %s with its refusal, without a refresh or a second request', async (_method, invoke) => {
+        const fetchFn = makeFetch(async () => stepUp());
+        const onUnauthorized = vi.fn<UnauthorizedHandler>().mockResolvedValue(true);
+        const client = makeClient(fetchFn, { onUnauthorized });
+
+        const error = await rejectionOf(invoke(client), HttpError);
+
+        expect(error.status).toBe(401);
+        expect(error.headers['www-authenticate']).toBe(challenge);
+        expect(onUnauthorized).not.toHaveBeenCalled();
+        expect(fetchFn).toHaveBeenCalledOnce();
+    });
+
+    it('notifies the response-error handler of the refusal once', async () => {
+        const onResponseError = vi.fn();
+        const client = makeClient(
+            makeFetch(async () => stepUp()),
+            { onUnauthorized: vi.fn(), onResponseError },
+        );
+
+        const error = await rejectionOf(client.get('/payments'), HttpError);
+
+        expect(onResponseError).toHaveBeenCalledExactlyOnceWith(error, expect.objectContaining({ method: 'GET' }));
+    });
+
+    it('keeps the refusal from the response-error handler when the request opts out', async () => {
+        const onResponseError = vi.fn();
+        const client = makeClient(
+            makeFetch(async () => stepUp()),
+            { onUnauthorized: vi.fn(), onResponseError },
+        );
+
+        await rejectionOf(client.get('/payments', { notifyOnError: false }), HttpError);
+
+        expect(onResponseError).not.toHaveBeenCalled();
+    });
+
+    it('rejects a transient retry that ends in a step-up challenge without a refresh', async () => {
+        const fetchFn = vi
+            .fn<(...args: FetchArgs) => Promise<Response>>()
+            .mockResolvedValueOnce(new Response('', { status: 503 }))
+            .mockResolvedValueOnce(stepUp());
+        const onUnauthorized = vi.fn<UnauthorizedHandler>().mockResolvedValue(true);
+        const client = makeClient(fetchFn, { onUnauthorized, retry: { attempts: 1, backoff: { delayFor: () => 0 } } });
+
+        const error = await rejectionOf(client.get('/payments'), HttpError);
+
+        expect(error.headers['www-authenticate']).toBe(challenge);
+        expect(onUnauthorized).not.toHaveBeenCalled();
+        expect(fetchFn).toHaveBeenCalledTimes(2);
+    });
+
+    it('rejects a step-up challenge on the retry after a refresh without another refresh', async () => {
+        const fetchFn = vi
+            .fn<(...args: FetchArgs) => Promise<Response>>()
+            .mockResolvedValueOnce(unauthorized())
+            .mockResolvedValueOnce(stepUp());
+        const onUnauthorized = vi.fn<UnauthorizedHandler>().mockResolvedValue(true);
+        const client = makeClient(fetchFn, { onUnauthorized });
+
+        const error = await rejectionOf(client.get('/payments'), HttpError);
+
+        expect(error.headers['www-authenticate']).toBe(challenge);
+        expect(onUnauthorized).toHaveBeenCalledOnce();
+        expect(fetchFn).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+        ['an expired token', { 'WWW-Authenticate': 'Bearer error="invalid_token"' }],
+        ['no challenge', {}],
+        [
+            'the step-up error on another scheme',
+            { 'WWW-Authenticate': 'Basic error="insufficient_user_authentication"' },
+        ],
+    ])('still refreshes and retries a 401 carrying %s', async (_case, headers) => {
+        const fetchFn = vi
+            .fn<(...args: FetchArgs) => Promise<Response>>()
+            .mockResolvedValueOnce(new Response('', { status: 401, headers }))
+            .mockResolvedValueOnce(jsonResponse({ retried: true }));
+        const onUnauthorized = vi.fn<UnauthorizedHandler>().mockResolvedValue(true);
+        const client = makeClient(fetchFn, { onUnauthorized });
+
+        await expect(client.get('/payments')).resolves.toStrictEqual({ retried: true });
+        expect(onUnauthorized).toHaveBeenCalledOnce();
+        expect(fetchFn).toHaveBeenCalledTimes(2);
+    });
+});
+
 describe('FetchHttpClient - network failure', () => {
     it('throws a NetworkError naming the request when fetch rejects', async () => {
         const cause = new TypeError('Failed to fetch');

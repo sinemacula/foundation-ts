@@ -20,6 +20,7 @@ const SRC = resolve(import.meta.dirname, '..', 'src');
 const INTERNAL_MODULES = [
     'analytics/console-analytics-tracker',
     'http/abort-scope',
+    'http/auth-challenges',
     'http/response-error',
     'http/response-headers',
     'logging/console-logger',

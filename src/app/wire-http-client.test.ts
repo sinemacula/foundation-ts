@@ -603,6 +603,46 @@ describe('wireHttpClient', () => {
             expect(toaster.recorded).toStrictEqual([]);
             expect(reporter.captured).toStrictEqual([]);
         });
+
+        it('hands a step-up refusal to module handlers alone, without a refresh, toast or report', async () => {
+            const toaster = createRecordingToaster();
+            const reporter = createRecordingReporter();
+            const received: unknown[] = [];
+            const onUnauthorized = vi.fn<UnauthorizedHandler>().mockResolvedValue(true);
+
+            installToasts(toaster);
+            installReporting(reporter);
+
+            const stub = createFetchStub(
+                () =>
+                    new Response('', {
+                        status: 401,
+                        headers: { 'www-authenticate': 'Bearer error="insufficient_user_authentication"' },
+                    }),
+            );
+            const client = wireHttpClient({
+                config: createConfig(),
+                fetchFn: stub.fetchFn,
+                contributions: createContributions({
+                    onUnauthorized,
+                    responseErrorHandlers: [
+                        error => {
+                            received.push(error);
+                        },
+                    ],
+                }),
+                unexpectedErrorToastKey: TOAST_KEY,
+            });
+
+            const error = await rejectionOf(client.get('payments'));
+
+            expect(error).toBeInstanceOf(HttpError);
+            expect(received).toStrictEqual([error]);
+            expect(onUnauthorized).not.toHaveBeenCalled();
+            expect(stub.urls).toHaveLength(1);
+            expect(toaster.recorded).toStrictEqual([]);
+            expect(reporter.captured).toStrictEqual([]);
+        });
     });
 
     describe('configured request timeout', () => {

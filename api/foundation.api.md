@@ -684,6 +684,18 @@ export interface ModuleHttpContributions {
 }
 ```
 
+## dist/http/step-up-challenge.d.ts
+
+Exported as `@sinemacula/foundation/http/step-up-challenge`.
+
+```ts
+export interface StepUpChallenge {
+    readonly acrValues: readonly string[];
+    readonly maxAgeSeconds: number | null;
+}
+export declare function readStepUpChallenge(error: unknown): StepUpChallenge | null;
+```
+
 ## dist/http/token-refresh-coordinator.d.ts
 
 Exported as `@sinemacula/foundation/http/token-refresh-coordinator`.
