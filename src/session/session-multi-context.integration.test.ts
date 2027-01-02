@@ -15,6 +15,7 @@ import { KeyValueSessionPersistence } from './key-value-session-persistence';
 import type { PasswordCredentials } from './session-api';
 import type { SessionCoreContext } from './session-core';
 import {
+    clearSession,
     createInitialSessionState,
     hydrateSession,
     loginWithCredentials,
@@ -28,7 +29,7 @@ import type { SessionLock } from './session-lock';
 import type { PendingAuthentication } from './session-outcomes';
 import type { SessionState } from './session-state';
 import type { SessionUser } from './session-user';
-import type { FakeAuthOperation, FakeAuthServerOptions } from './test-support/fake-auth-server';
+import type { FakeAuthOperation, FakeAuthServerOptions, FakeRevocationReason } from './test-support/fake-auth-server';
 import { FakeAuthServer } from './test-support/fake-auth-server';
 
 const ALICE: PasswordCredentials = { email: 'alice@example.com', password: 'secret' };
@@ -114,6 +115,14 @@ interface Tab {
      * @returns the release
      */
     hold(operation: FakeAuthOperation): () => void;
+
+    /**
+     * Hold the answer to the context's next refresh, once the server has served
+     * it, until released.
+     *
+     * @returns the release
+     */
+    holdAnswer(): () => void;
 }
 
 /** Contexts sharing one store, one exchange lock and one server. */
@@ -155,19 +164,32 @@ function world(options: Omit<FakeAuthServerOptions, 'now'> = {}): World {
         tab: () => {
             const state = createInitialSessionState();
             const held = new Map<FakeAuthOperation, Promise<void>>();
+            let answer: Promise<void> | null = null;
+            const api = server.api({
+                accessToken: () => state.accessToken,
+                before: async operation => {
+                    const gate = held.get(operation);
+
+                    held.delete(operation);
+                    await gate;
+                },
+            });
 
             return {
                 state,
                 context: {
-                    api: server.api({
-                        accessToken: () => state.accessToken,
-                        before: async operation => {
-                            const gate = held.get(operation);
+                    api: {
+                        ...api,
+                        refresh: async refreshToken => {
+                            const result = await api.refresh(refreshToken);
+                            const gate = answer;
 
-                            held.delete(operation);
+                            answer = null;
                             await gate;
+
+                            return result;
                         },
-                    }),
+                    },
                     persistence: new KeyValueSessionPersistence(storage, { lock: persistenceLock }),
                     device: () => ({ uuid: 'device', os: 'macOS' }),
                     createLineage: () => {
@@ -186,6 +208,17 @@ function world(options: Omit<FakeAuthServerOptions, 'now'> = {}): World {
                             release = resolve;
                         }),
                     );
+
+                    return () => {
+                        release();
+                    };
+                },
+                holdAnswer: () => {
+                    let release!: () => void;
+
+                    answer = new Promise<void>(resolve => {
+                        release = resolve;
+                    });
 
                     return () => {
                         release();
@@ -694,6 +727,49 @@ describe('contexts sharing a persisted session', () => {
             expect(b.state).toStrictEqual(held);
             expect(a.state.user?.id).toBe(ALICE.email);
         });
+
+        it.each<[string, Omit<FakeAuthServerOptions, 'now'>, string, 'a' | 'b', FakeRevocationReason | null, number]>([
+            ['its own switch the server answered', {}, 'north', 'a', 'signed_out', 1],
+            [
+                'its own switch the server answered, in cookie transport',
+                { transport: 'cookie' },
+                'north',
+                'a',
+                'signed_out',
+                1,
+            ],
+            ["another context's switch the server answered", {}, 'north', 'b', 'signed_out', 2],
+            [
+                'its own switch whose answer was lost, in cookie transport',
+                { transport: 'cookie' },
+                'south',
+                'a',
+                'signed_out',
+                1,
+            ],
+        ])(
+            'never revoke the session for reuse when a sign-out with an expired bearer token overtakes %s',
+            async (_label, options, destination, who, revoked, logouts) => {
+                const built = world({ ...options, graceMs: 0, accessTtlMs: 60_000, destinations: { south: 'lost' } });
+                const [a, b] = await twoSignedIn(built);
+                const signer = who === 'a' ? a : b;
+                const release = a.hold('switch');
+
+                built.advance(60_000);
+                const switching = switchSession(a.state, a.context, destination);
+
+                await flush();
+                const logout = logoutSession(signer.state, signer.context);
+
+                await flush();
+                release();
+                await Promise.all([switching, logout]);
+
+                expect(built.server.sessions().map(session => session.revoked)).toStrictEqual([revoked]);
+                expect(served(built.server, 'logout')).toBe(logouts);
+                expect(JSON.parse(built.storage.get('auth.session') ?? 'null')).toMatchObject({ session: null });
+            },
+        );
     });
 
     it('lose the session when a rotation that could not be persisted is replayed after the grace window', async () => {
@@ -751,4 +827,129 @@ describe('contexts sharing a persisted session', () => {
             expect(a.state).toStrictEqual(createInitialSessionState());
         },
     );
+
+    it.each<[string, (built: World, a: Tab, b: Tab) => Promise<unknown>]>([
+        [
+            'its own refresh the server answered',
+            async (_built, _a, b) => {
+                const release = b.holdAnswer();
+                const refresh = refreshSession(b.state, b.context);
+
+                await flush();
+                const logout = logoutSession(b.state, b.context);
+
+                release();
+
+                return Promise.all([refresh, logout]);
+            },
+        ],
+        [
+            'its own refresh whose rotation is saved after the sign-out starts',
+            async (built, _a, b) => {
+                const release = b.hold('refresh');
+                const refresh = refreshSession(b.state, b.context);
+
+                await flush();
+                let open!: () => void;
+                built.persistenceLock.gate = new Promise<void>(resolve => {
+                    open = resolve;
+                });
+                release();
+                await flush();
+                const logout = logoutSession(b.state, b.context);
+
+                open();
+
+                return Promise.all([refresh, logout]);
+            },
+        ],
+        [
+            'a rotation another context persisted',
+            async (_built, a, b) => {
+                await refreshSession(a.state, a.context);
+                await logoutSession(b.state, b.context);
+            },
+        ],
+        [
+            'a refresh another context has in flight',
+            async (_built, a, b) => {
+                const release = a.holdAnswer();
+                const refresh = refreshSession(a.state, a.context);
+
+                await flush();
+                const logout = logoutSession(b.state, b.context);
+
+                await flush();
+                release();
+
+                return Promise.all([refresh, logout]);
+            },
+        ],
+        [
+            'another context clearing during its own refresh',
+            async (_built, a, b) => {
+                const release = b.holdAnswer();
+                const refresh = refreshSession(b.state, b.context);
+
+                await flush();
+                const clear = clearSession(b.state, b.context);
+
+                await flush();
+                const logout = logoutSession(a.state, a.context);
+
+                await flush();
+                release();
+
+                return Promise.all([refresh, clear, logout]);
+            },
+        ],
+        [
+            'another context signing out during its own refresh',
+            async (_built, a, b) => {
+                const release = b.holdAnswer();
+                const refresh = refreshSession(b.state, b.context);
+
+                await flush();
+                const first = logoutSession(b.state, b.context);
+
+                await flush();
+                const second = logoutSession(a.state, a.context);
+
+                await flush();
+                release();
+
+                return Promise.all([refresh, first, second]);
+            },
+        ],
+    ])(
+        'leave the session signed out, never revoked for reuse, when a sign-out with an expired bearer token follows %s',
+        async (_label, play) => {
+            const built = world({ graceMs: 0, accessTtlMs: 60_000 });
+            const [a, b] = await twoSignedIn(built);
+
+            built.advance(60_000);
+            await play(built, a, b);
+
+            expect(built.server.sessions().map(session => session.revoked)).toStrictEqual(['signed_out']);
+            expect(served(built.server, 'refresh')).toBe(1);
+            expect(JSON.parse(built.storage.get('auth.session') ?? 'null')).toMatchObject({ session: null });
+        },
+    );
+
+    it('leave both sessions live, presenting no refresh token, when a lagging context signs out a session that another context rotated and then signed in over', async () => {
+        const built = world({ graceMs: 0, accessTtlMs: 60_000 });
+        const [a, b] = await twoSignedIn(built);
+
+        built.advance(60_000);
+        await refreshSession(a.state, a.context);
+        await loginWithCredentials(a.state, a.context, BOB);
+        await logoutSession(b.state, b.context);
+
+        expect(
+            built.server.requests
+                .filter(request => request.operation === 'logout')
+                .map(request => request.refreshToken),
+        ).toStrictEqual([null]);
+        expect(built.server.sessions().map(session => session.revoked)).toStrictEqual([null, null]);
+    });
 });

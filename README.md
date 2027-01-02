@@ -530,7 +530,7 @@ is then loaded outside the lock. The outcome is:
 - `failed`, keeping the session when nothing was sent or the server proved it did not switch, and resetting the state
   and signing the destination's session out on the server when it could not be persisted;
 - `superseded` when the state held no session, or it was signed out or replaced meanwhile; a switched session that is
-  discarded is signed out on the server.
+  discarded is signed out on the server, in place of a sign-out the same context started meanwhile.
 
 When a pending, refused or unconfirmed session cannot be cleared from persistence, the switch discards it from state and
 reports `failed`, but the stored session stays readable by other contexts, one of which may refresh it, unless the
