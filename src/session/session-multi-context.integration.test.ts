@@ -739,6 +739,7 @@ describe('contexts sharing a persisted session', () => {
                 1,
             ],
             ["another context's switch the server answered", {}, 'north', 'b', 'signed_out', 2],
+            ['its own switch whose answer was lost', {}, 'south', 'a', null, 1],
             [
                 'its own switch whose answer was lost, in cookie transport',
                 { transport: 'cookie' },
@@ -770,6 +771,30 @@ describe('contexts sharing a persisted session', () => {
                 expect(JSON.parse(built.storage.get('auth.session') ?? 'null')).toMatchObject({ session: null });
             },
         );
+
+        it("still let another context's sign-out present the spent token when a switch's answer is lost, revoking the session for reuse once its bearer token has expired", async () => {
+            const built = world({ graceMs: 0, accessTtlMs: 60_000, destinations: { south: 'lost' } });
+            const [a, b] = await twoSignedIn(built);
+            const spent = b.state.refreshToken;
+            const release = a.hold('switch');
+
+            built.advance(60_000);
+            const switching = switchSession(a.state, a.context, 'south');
+
+            await flush();
+            const logout = logoutSession(b.state, b.context);
+
+            await flush();
+            release();
+            await Promise.all([switching, logout]);
+
+            expect(
+                built.server.requests
+                    .filter(request => request.operation === 'logout')
+                    .map(request => request.refreshToken),
+            ).toStrictEqual([spent]);
+            expect(built.server.sessions().map(session => session.revoked)).toStrictEqual(['rotation_reuse']);
+        });
     });
 
     it('lose the session when a rotation that could not be persisted is replayed after the grace window', async () => {

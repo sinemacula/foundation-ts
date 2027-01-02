@@ -526,7 +526,8 @@ is then loaded outside the lock. The outcome is:
 - `unconfirmed`, clearing the session too, since a refresh inside the server's grace window, or a cookie the lost answer
   set, could otherwise install the destination's tokens under the earlier user; sign in again. A switch that presented
   no refresh token, as in cookie transport, then attempts a server sign-out with the tokens it held, which deletes such
-  a cookie; one that presented a refresh token sends none, since that token may be spent;
+  a cookie; one that presented a refresh token sends none, since that token may be spent, and a sign-out the same
+  context started meanwhile leaves it out;
 - `failed`, keeping the session when nothing was sent or the server proved it did not switch, and resetting the state
   and signing the destination's session out on the server when it could not be persisted;
 - `superseded` when the state held no session, or it was signed out or replaced meanwhile; a switched session that is
@@ -534,7 +535,9 @@ is then loaded outside the lock. The outcome is:
 
 When a pending, refused or unconfirmed session cannot be cleared from persistence, the switch discards it from state and
 reports `failed`, but the stored session stays readable by other contexts, one of which may refresh it, unless the
-sign-out an unconfirmed switch attempts in cookie transport has deleted the cookie.
+sign-out an unconfirmed switch attempts in cookie transport has deleted the cookie. A sign-out another context starts
+while a switch that presented a refresh token is in flight still presents that token, so when the answer is lost and
+that context's bearer token has expired, the server can revoke the session for reuse outside its grace window.
 
 ```ts
 interface Workspace {

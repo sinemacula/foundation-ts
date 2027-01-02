@@ -543,11 +543,15 @@ export async function refreshSession<U extends SessionUser, C, P extends Pending
  * answer is discarded, and a switched session signed out on the server once the
  * persistence operations the state has queued settle, the lock held until then.
  * That sign-out, and the one an unconfirmed switch attempts, stand in for any
- * sign-out of the earlier session pending in this state. When a pending,
- * refused or unconfirmed session cannot be cleared from persistence, it stays
- * readable by other contexts, one of which may refresh it once the lock is
- * released, unless the sign-out an unconfirmed switch attempts deleted the
- * cookie it would present.
+ * sign-out of the earlier session pending in this state; once a switch that
+ * presented a refresh token goes unconfirmed, such a sign-out leaves that token
+ * out. A sign-out another context started during the request still presents it,
+ * so when the answer is lost and that sign-out's bearer token has expired, the
+ * server can revoke the session for reuse outside its grace window. When a
+ * pending, refused or unconfirmed session cannot be cleared from persistence,
+ * it stays readable by other contexts, one of which may refresh it once the
+ * lock is released, unless the sign-out an unconfirmed switch attempts deleted
+ * the cookie it would present.
  *
  * @throws {@link SessionError} when the gateway cannot switch or the context
  * creates an empty lineage, before anything is sent
@@ -638,11 +642,12 @@ export async function replaceAccessToken<U extends SessionUser, C>(
  * next, then the server is asked to invalidate it. The request presents the
  * tokens held when it was called, or those of a later version of the same
  * session the clear found stored instead, and leaves the refresh token out when
- * it may be spent: when the clear found anything else stored, or found anything
- * at all while the state held tokens it could not persist. A superseded refresh
- * of the same session in this state, whose discarded answer carries a refresh
- * token, attempts the sign-out in its place, and so does a superseded switch of
- * it that discards a switched session or goes unconfirmed presenting no refresh
+ * it may be spent: when the clear found anything else stored, found anything at
+ * all while the state held tokens it could not persist, or a switch of the same
+ * session in this state went unconfirmed. A superseded refresh of the same
+ * session in this state, whose discarded answer carries a refresh token,
+ * attempts the sign-out in its place, and so does a superseded switch of it
+ * that discards a switched session or goes unconfirmed presenting no refresh
  * token. Otherwise the server is asked only while the persisted session is
  * still the one this sign-out left, so a sign-in that landed meanwhile, in any
  * context, is never signed out; a skipped or failed request leaves the server
@@ -965,6 +970,18 @@ async function relinquish(
 }
 
 /**
+ * Leave the refresh token out of the sign-outs pending in the state of a
+ * session whose refresh token an exchange may have spent.
+ */
+function forgo(ledger: Ledger, lineage: string): void {
+    for (const signOut of ledger.signOuts) {
+        if (signOut.lineage === lineage) {
+            signOut.tokens = { ...signOut.tokens, refreshToken: null };
+        }
+    }
+}
+
+/**
  * Wait for the persistence operations the state has queued to settle.
  */
 function drain(ledger: Ledger): Promise<void> {
@@ -1023,7 +1040,9 @@ async function retryUnsaved(scope: Scope, turn: Turn): Promise<Unasked | null> {
  * persisted session, ask the server, then conclude its answer. An unconfirmed
  * answer to a switch that presented no refresh token is then signed out on the
  * server with the tokens presented, since a cookie the lost answer may have set
- * belongs to no context.
+ * belongs to no context; to one that presented a refresh token, the sign-outs
+ * of the presented session pending in the state leave it out, since it may be
+ * spent.
  */
 async function exchangeSwitch<P extends PendingAuthentication>(
     scope: Scope,
@@ -1049,6 +1068,8 @@ async function exchangeSwitch<P extends PendingAuthentication>(
 
     if (result.kind === 'unconfirmed' && presented?.refreshToken === null) {
         await relinquish(ledger, api, change.from, presented);
+    } else if (result.kind === 'unconfirmed') {
+        forgo(ledger, change.from);
     }
 
     return exchanged;

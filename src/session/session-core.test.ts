@@ -3795,7 +3795,7 @@ describe('switchSession', () => {
             'an unconfirmed switch',
             { kind: 'unconfirmed', error: new NetworkError('offline') },
             ['load', 'clear@1', 'load'],
-            [tokens('a')],
+            [tokens('a', { refreshToken: null })],
         ],
         [
             'a refused destination',
@@ -3867,8 +3867,55 @@ describe('switchSession', () => {
     );
 
     it.each([
+        ['lands', null, ['load', 'clear@1', 'clear@2', 'load'], 3],
+        ['fails', new Error('unavailable'), ['load', 'clear@1', 'clear@1', 'load'], 2],
+    ])(
+        'leaves the refresh token out of a sign-out that overtakes an unconfirmed switch while its clear %s',
+        async (_label, failure, operations, revision) => {
+            const { state, api, persistence, context } = await signedIn(tokens('a'));
+            const gate = deferred<undefined>();
+            api.switches.push({ kind: 'unconfirmed', error: new NetworkError('offline') });
+            persistence.clearGate = gate.promise;
+            persistence.clearFailure = failure;
+
+            const switching = switchSession(state, context, NORTH);
+
+            await flush();
+            const logout = logoutSession(state, context);
+
+            gate.resolve(undefined);
+            await logout;
+
+            await expect(switching).resolves.toStrictEqual({ kind: 'superseded' });
+            expect(persistence.operations).toStrictEqual(operations);
+            expect(persistence.snapshot).toStrictEqual({ revision, session: null });
+            expect(api.logoutCalls).toStrictEqual([tokens('a', { refreshToken: null })]);
+        },
+    );
+
+    it('leaves the refresh token out of a sign-out whose clear fails once it overtook an unconfirmed switch', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const response = deferred<SwitchResult>();
+        const failure = new Error('unavailable');
+        api.switches.push(response.promise);
+
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+        persistence.clearFailure = failure;
+        const logout = logoutSession(state, context);
+
+        response.resolve({ kind: 'unconfirmed', error: new NetworkError('offline') });
+
+        await expect(logout).rejects.toBe(failure);
+        await expect(switching).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(persistence.snapshot).toStrictEqual({ revision: 1, session: persisted('a') });
+        expect(api.logoutCalls).toStrictEqual([tokens('a', { refreshToken: null })]);
+    });
+
+    it.each([
         ['a switched session', switched('c'), [tokens('c'), tokens('b')]],
-        ['a transient failure', { kind: 'retryable', error: new NetworkError('offline') }, [tokens('b')]],
+        ['an unconfirmed switch', { kind: 'unconfirmed', error: new NetworkError('offline') }, [tokens('b')]],
     ] as const)(
         'leaves alone a sign-out of another session the state adopted during a request answered with %s',
         async (_label, result, logouts) => {
