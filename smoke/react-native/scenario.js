@@ -14,6 +14,7 @@ import { Environment } from '@sinemacula/foundation/config/environment';
 import { ObjectEnvironmentSource } from '@sinemacula/foundation/config/object-environment-source';
 import { FetchHttpClient } from '@sinemacula/foundation/http/fetch-http-client';
 import { HttpError, HttpValidationError } from '@sinemacula/foundation/http/http-error';
+import { parseRetryAfter } from '@sinemacula/foundation/http/retry-after';
 import { ApiQuery } from '@sinemacula/foundation/query/api-query';
 import { createDefaultSessionApi } from '@sinemacula/foundation/session/default-session-api';
 import { KeyValueSessionPersistence } from '@sinemacula/foundation/session/key-value-session-persistence';
@@ -36,10 +37,13 @@ const EXPECTED_QUERY =
 
 const SIGNED_IN_USER = { id: 7, email: 'ada@example.test', name: 'Ada Lovelace', permissions: [] };
 
+const RETRY_AFTER_NOW = Date.UTC(1994, 10, 6, 8, 49, 30);
+
 const ROUTES = {
     'POST auth/sign-in': [200, { data: { access_token: 'access-1', expires_in: 3600, refresh_token: 'refresh-1' } }],
     'GET users/self': [200, { data: { id: 7, email: 'ada@example.test', first_name: 'Ada', last_name: 'Lovelace' } }],
     'POST auth/refresh': [200, { data: { access_token: 'access-2', expires_in: 3600, refresh_token: 'refresh-2' } }],
+    'GET items': [200, { data: [{ id: '1' }] }],
     'GET widgets/1': [
         200,
         { data: { id: '1', name: 'Widget' } },
@@ -81,18 +85,10 @@ function assertEqual(label, actual, expected) {
 }
 
 /**
- * A fetch stub answering ROUTES with minimal JSON responses, their headers
- * built by the polyfill React Native ships.
+ * A minimal JSON response, its headers built by the polyfill React Native
+ * ships.
  */
-function scriptedFetch(url, init) {
-    const route = ROUTES[`${init.method} ${url.slice(BASE_URL.length + 1)}`];
-
-    if (route === undefined) {
-        return Promise.reject(new ScenarioError(`Unexpected request: ${init.method} ${url}`));
-    }
-
-    const [status, body, headers = []] = route;
-
+function respond(status, body, headers = []) {
     return Promise.resolve({
         ok: status < 400,
         status,
@@ -101,8 +97,48 @@ function scriptedFetch(url, init) {
     });
 }
 
-/** Boot the core and check the service accessors return what it built. */
+/** A fetch stub answering ROUTES. */
+function scriptedFetch(url, init) {
+    const route = ROUTES[`${init.method} ${url.slice(BASE_URL.length + 1)}`];
+
+    if (route === undefined) {
+        return Promise.reject(new ScenarioError(`Unexpected request: ${init.method} ${url}`));
+    }
+
+    return respond(...route);
+}
+
+/**
+ * A fetch stub answering ROUTES that first refuses each URL with a 429 asking
+ * for no wait, counting the requests it answers.
+ */
+function throttledFetch() {
+    const seen = new Set();
+
+    /** Refuse the first request for each URL, then answer from ROUTES. */
+    const fetchFn = (url, init) => {
+        fetchFn.requests += 1;
+
+        if (seen.has(url)) {
+            return scriptedFetch(url, init);
+        }
+
+        seen.add(url);
+
+        return respond(429, {}, [['Retry-After', '0']]);
+    };
+
+    fetchFn.requests = 0;
+
+    return fetchFn;
+}
+
+/**
+ * Boot the core with a retry policy, check the service accessors return what it
+ * built, and recover a GET refused with a 429.
+ */
 async function boot() {
+    const fetchFn = throttledFetch();
     const core = await bootFoundationCore(
         {
             createEnvironment: () => new Environment(new ObjectEnvironmentSource({})),
@@ -115,19 +151,25 @@ async function boot() {
             storage: new MemoryStorage(),
             toasts: { error: () => 'toast', information: () => 'toast' },
             confirm: { confirm: () => Promise.resolve(true) },
+            http: { retry: { attempts: 1 } },
             collectHttpContributions: () => ({
                 requestInterceptors: [],
                 onUnauthorized: null,
                 responseErrorHandlers: [],
             }),
         },
-        { fetchFn: scriptedFetch },
+        { fetchFn },
     );
 
     assertEqual('api() is the booted client', api() === core.http, true);
     assertEqual('appConfig() is the booted settings', appConfig() === core.settings, true);
 
-    return { app: appConfig().app.name };
+    const items = await core.http.get('items');
+
+    assertEqual('recovered items', items, { data: [{ id: '1' }] });
+    assertEqual('requests for the refused GET', fetchFn.requests, 2);
+
+    return { app: appConfig().app.name, items, requests: fetchFn.requests };
 }
 
 /**
@@ -214,6 +256,21 @@ async function responseHeaders() {
     return { status, headers: { ...headers }, body };
 }
 
+/** Parse delay-seconds and each HTTP-date form against a fixed time. */
+function retryAfter() {
+    const waits = [
+        '120',
+        'Sun, 06 Nov 1994 08:49:37 GMT',
+        'Sunday, 06-Nov-94 08:49:37 GMT',
+        'Sun Nov  6 08:49:37 1994',
+        'soon',
+    ].map(value => parseRetryAfter(value, RETRY_AFTER_NOW));
+
+    assertEqual('retry-after waits', waits, [120000, 7000, 7000, 7000, null]);
+
+    return waits;
+}
+
 /** Compile a list query and check it against the literal src produces. */
 function query() {
     const compiled = ApiQuery.create()
@@ -241,6 +298,7 @@ export async function runScenario() {
         session: await session(),
         validation: await validation(),
         responseHeaders: await responseHeaders(),
+        retryAfter: retryAfter(),
         query: query(),
     };
 }

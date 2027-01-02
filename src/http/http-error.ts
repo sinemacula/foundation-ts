@@ -67,7 +67,7 @@ export class TimeoutError extends NetworkError {
 
 /**
  * The caller's `AbortSignal` fired, during the request, while its body was
- * read, or during a retry backoff.
+ * read, or while it waited to be retried.
  */
 export class CancelledError extends Error {
     constructor(message: string, options?: ErrorOptions) {
