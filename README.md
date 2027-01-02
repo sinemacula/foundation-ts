@@ -79,6 +79,29 @@ load within `timeout` (default 5000 ms). A 404 counts as empty, an invalid `time
 any other failure rejects with a `RuntimeEnvironmentError`. The installed services are then available through
 `@sinemacula/foundation/app/services`.
 
+### Request language
+
+`createAcceptLanguageInterceptor` (`http/accept-language-interceptor`) sends the application's locale as
+`Accept-Language`, so an API that translates its messages can answer in the language on screen rather than the browser's
+or the platform's. Kernels opt in by adding it to the preset interceptors; it reads the provider each time a request
+goes out, so a locale change applies to the next request.
+
+```ts
+const acceptLanguage = createAcceptLanguageInterceptor({ getLocale: () => activeLocale() });
+
+const core = await bootFoundationCore(
+    { ...options, http: { ...options.http, interceptors: [...(options.http?.interceptors ?? []), acceptLanguage] } },
+    { fetchFn },
+);
+```
+
+A request that already carries `Accept-Language`, from its own headers or the client's defaults, keeps it. While the
+provider returns `null` or anything but a single basic language range other than `*`, the header is left to the
+platform. The value is a preference: it goes out as returned, without a fallback list, and the server chooses the
+language. `Accept-Language` is a CORS-safelisted request header while its value is at most 128 bytes of
+`0-9 A-Z a-z space * , - . ; =`, so on its own it adds no preflight. Cacheable responses selected by it should carry
+`Vary: Accept-Language`.
+
 ### Querying
 
 `ApiQuery` speaks the `sinemacula/laravel-api-toolkit` query grammar. It is immutable: every call returns a new
