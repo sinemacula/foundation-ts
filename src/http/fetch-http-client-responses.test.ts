@@ -595,6 +595,32 @@ describe('FetchHttpClient - send', () => {
         expect(error.headers['www-authenticate']).toBe(challenge);
     });
 
+    it('snapshots the headers once, before the body is read', async () => {
+        const entries: Array<[string, string]> = [['content-type', 'application/json']];
+        const forEach = vi.fn((callback: (value: string, name: string) => void) => {
+            for (const [name, value] of entries) {
+                callback(value, name);
+            }
+        });
+        const response = {
+            ok: true,
+            status: 200,
+            headers: { forEach },
+            text: () => {
+                entries.splice(0, entries.length, ['content-type', 'text/plain'], ['etag', '"late"']);
+
+                return Promise.resolve('{"id":1}');
+            },
+        } as unknown as Response;
+        const client = makeClient(makeFetch(async () => response));
+
+        const result = await client.send('GET', '/widgets/1');
+
+        expect(forEach).toHaveBeenCalledOnce();
+        expect(result.body).toStrictEqual({ id: 1 });
+        expect(result.headers).toEqual({ 'content-type': 'application/json' });
+    });
+
     it('lets a header read failure from a non-Fetch response propagate unclassified and unretried', async () => {
         const failure = new Error('headers unreadable');
         const response = {
@@ -641,6 +667,23 @@ describe('FetchHttpClient - send', () => {
 });
 
 describe('FetchHttpClient - error response headers', () => {
+    it('rejects a 304 as an HttpError with its headers, unreported when the request opts out', async () => {
+        const onResponseError = vi.fn();
+        const client = makeClient(
+            makeFetch(async () => new Response(null, { status: 304, headers: { ETag: 'W/"1"' } })),
+            { onResponseError },
+        );
+
+        const error = await rejectionOf(
+            client.send('GET', '/widgets/1', { headers: { 'if-none-match': 'W/"1"' }, notifyOnError: false }),
+            HttpError,
+        );
+
+        expect(error.status).toBe(304);
+        expect(error.headers).toEqual({ etag: 'W/"1"' });
+        expect(onResponseError).not.toHaveBeenCalled();
+    });
+
     it('carries the headers on a plain HttpError', async () => {
         const error = await rejectionFor(
             jsonResponse({ message: 'slow down' }, 429, { 'Retry-After': '120' }),

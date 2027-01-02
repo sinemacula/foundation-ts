@@ -234,6 +234,17 @@ describe('FetchHttpClient - send', () => {
         expect(lastInit(fetchFn).body).toBe('"positional"');
     });
 
+    it('checks only the caller input, so an interceptor may still add a GET body', async () => {
+        const fetchFn = makeFetch(async () => jsonResponse({}));
+        const client = makeClient(fetchFn, {
+            requestInterceptors: [request => ({ ...request, body: { added: true } })],
+        });
+
+        await client.send('GET', '/widgets');
+
+        expect(lastInit(fetchFn)).toMatchObject({ method: 'GET', body: '{"added":true}' });
+    });
+
     it('asks a downloadResponse for any type while still preferring JSON errors', async () => {
         const fetchFn = makeFetch(async () => new Response(new Blob(['bytes']), { status: 200 }));
 
