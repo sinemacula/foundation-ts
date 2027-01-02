@@ -67,7 +67,7 @@ export interface SessionCoreContext<
     /** Create the lineage of a new sign-in: a non-empty string unique to it, such as a random UUID; not a secret. */
     readonly createLineage: () => string;
 
-    /** Serialises every sign-in, refresh, sign-out, access-token replacement and hydration of a pair that could not be persisted across the contexts sharing the persisted session, such as a Web Lock, and is never the persistence's own lock; a request that never settles holds every later exchange, so give the HTTP client a timeout that aborts it. Default: one in-process lock per state, which suffices only while one state uses the persisted session. */
+    /** Serialises every sign-in, refresh, sign-out and access-token replacement, and every hydration called while the state holds a pair that could not be persisted, across the contexts sharing the persisted session, such as a Web Lock, and is never the persistence's own lock; a request that never settles holds every later exchange, so give the HTTP client a timeout that aborts it. Default: one in-process lock per state, which suffices only while one state uses the persisted session. */
     readonly exchangeLock?: SessionLock;
 }
 
@@ -122,7 +122,7 @@ interface Ledger {
     /** The pair the state holds that could not be persisted, or null. */
     unsaved: PersistedSession | null;
 
-    /** The last pair the state persisted, at the revision it was persisted at, or null. */
+    /** The last rotation or access-token replacement the state persisted, at the revision it produced, or null. */
     saved: SessionSnapshot | null;
 
     /** Runs the state's persistence operations one at a time. */
