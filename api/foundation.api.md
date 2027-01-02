@@ -1487,7 +1487,7 @@ export declare function sanitiseRedirectTarget(target: unknown, loginPath: strin
 Exported as `@sinemacula/foundation/session/session-api`.
 
 ```ts
-import type { LoginResult, PendingAuthentication, RefreshResult } from "./session-outcomes.js";
+import type { LoginResult, PendingAuthentication, RefreshResult, SwitchResult } from "./session-outcomes.js";
 import type { SessionTokens } from "./session-tokens.js";
 import type { SessionUser } from "./session-user.js";
 export interface SessionDevice {
@@ -1498,9 +1498,10 @@ export interface PasswordCredentials {
     readonly email: string;
     readonly password: string;
 }
-export interface SessionApi<U extends SessionUser = SessionUser, C = PasswordCredentials, P extends PendingAuthentication = PendingAuthentication, D = unknown> {
+export interface SessionApi<U extends SessionUser = SessionUser, C = PasswordCredentials, P extends PendingAuthentication = PendingAuthentication, D = unknown, S = never> {
     login(credentials: C, device: SessionDevice, refreshToken: string | null): Promise<LoginResult<P, D>>;
     refresh(refreshToken: string | null): Promise<RefreshResult<P>>;
+    switch?(input: S, refreshToken: string | null): Promise<SwitchResult<P>>;
     logout(tokens: SessionTokens): Promise<void>;
     currentUser(): Promise<U>;
 }
@@ -1513,13 +1514,13 @@ Exported as `@sinemacula/foundation/session/session-core`.
 ```ts
 import type { PasswordCredentials, SessionApi, SessionDevice } from "./session-api.js";
 import type { SessionLock } from "./session-lock.js";
-import type { AccessTokenReplacementOutcome, LoginOutcome, PendingAuthentication, RefreshOutcome } from "./session-outcomes.js";
+import type { AccessTokenReplacementOutcome, LoginOutcome, PendingAuthentication, RefreshOutcome, SwitchOutcome } from "./session-outcomes.js";
 import type { SessionPersistence } from "./session-persistence.js";
 import type { SessionState } from "./session-state.js";
 import type { SessionUser } from "./session-user.js";
-export interface SessionCoreContext<U extends SessionUser = SessionUser, C = PasswordCredentials, P extends PendingAuthentication = PendingAuthentication, D = unknown> {
+export interface SessionCoreContext<U extends SessionUser = SessionUser, C = PasswordCredentials, P extends PendingAuthentication = PendingAuthentication, D = unknown, S = never> {
     readonly persistence: SessionPersistence;
-    readonly api: SessionApi<U, C, P, D>;
+    readonly api: SessionApi<U, C, P, D, S>;
     readonly device: () => SessionDevice;
     readonly createLineage: () => string;
     readonly exchangeLock?: SessionLock;
@@ -1536,6 +1537,7 @@ export declare function createInitialSessionState<U extends SessionUser = Sessio
 export declare function hydrateSession<U extends SessionUser, C>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C>): Promise<void>;
 export declare function loginWithCredentials<U extends SessionUser, C, P extends PendingAuthentication = PendingAuthentication, D = unknown>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C, P, D>, credentials: C, options?: LoginOptions<NoInfer<D>>): Promise<LoginOutcome<P>>;
 export declare function refreshSession<U extends SessionUser, C, P extends PendingAuthentication = PendingAuthentication>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C, P>): Promise<RefreshOutcome<P>>;
+export declare function switchSession<U extends SessionUser, C, P extends PendingAuthentication, D, S>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C, P, D, S>, input: NoInfer<S>): Promise<SwitchOutcome<P>>;
 export declare function replaceAccessToken<U extends SessionUser, C>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C>, replacement: AccessTokenReplacement): Promise<AccessTokenReplacementOutcome>;
 export declare function logoutSession<U extends SessionUser, C>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C>): Promise<void>;
 export declare function clearSession<U extends SessionUser, C>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C>): Promise<void>;
@@ -1597,6 +1599,29 @@ export type RefreshResult<P extends PendingAuthentication = PendingAuthenticatio
     readonly kind: Exclude<RefreshFailureKind, "rejected">;
     readonly error: unknown;
 };
+export type SwitchResult<P extends PendingAuthentication = PendingAuthentication> = {
+    readonly kind: "switched";
+    readonly tokens: SessionTokens;
+} | {
+    readonly kind: "interactionRequired";
+    readonly pending: P;
+} | {
+    readonly kind: "rejected";
+    readonly error: unknown;
+    readonly reason?: RefreshRejectionReason;
+} | {
+    readonly kind: "destinationRefused";
+    readonly error: unknown;
+} | {
+    readonly kind: "retryable";
+    readonly error: unknown;
+} | {
+    readonly kind: "failed";
+    readonly error: unknown;
+} | {
+    readonly kind: "unconfirmed";
+    readonly error: unknown;
+};
 export type LoginOutcome<P extends PendingAuthentication = PendingAuthentication> = {
     readonly kind: "authenticated";
 } | {
@@ -1616,6 +1641,33 @@ export type RefreshOutcome<P extends PendingAuthentication = PendingAuthenticati
     readonly reason?: RefreshRejectionReason;
 } | {
     readonly kind: Exclude<RefreshFailureKind, "rejected">;
+    readonly error: unknown;
+} | {
+    readonly kind: "superseded";
+};
+export type SwitchOutcome<P extends PendingAuthentication = PendingAuthentication> = {
+    readonly kind: "switched";
+} | {
+    readonly kind: "switchedWithoutUser";
+    readonly error: unknown;
+} | {
+    readonly kind: "interactionRequired";
+    readonly pending: P;
+} | {
+    readonly kind: "rejected";
+    readonly error: unknown;
+    readonly reason?: RefreshRejectionReason;
+} | {
+    readonly kind: "destinationRefused";
+    readonly error: unknown;
+} | {
+    readonly kind: "retryable";
+    readonly error: unknown;
+} | {
+    readonly kind: "unconfirmed";
+    readonly error: unknown;
+} | {
+    readonly kind: "failed";
     readonly error: unknown;
 } | {
     readonly kind: "superseded";
@@ -1749,10 +1801,12 @@ Exported as `@sinemacula/foundation/session/test-support/fake-auth-server`.
 
 ```ts
 import type { PasswordCredentials, SessionApi } from "../session-api.js";
+import type { PendingAuthentication } from "../session-outcomes.js";
 import type { SessionTokens } from "../session-tokens.js";
 import type { SessionUser } from "../session-user.js";
-export type FakeRevocationReason = "signed_out" | "rotation_reuse" | "superseded";
-export type FakeAuthOperation = "login" | "refresh" | "logout" | "currentUser";
+export type FakeRevocationReason = "signed_out" | "rotation_reuse" | "superseded" | "pending";
+export type FakeAuthOperation = "login" | "refresh" | "switch" | "logout" | "currentUser";
+export type FakeSwitchAnswer = "pending" | "refused" | "lost";
 export interface FakeAuthServerOptions {
     readonly now: () => number;
     readonly graceMs?: number;
@@ -1760,6 +1814,7 @@ export interface FakeAuthServerOptions {
     readonly transport?: "body" | "cookie";
     readonly cookiesBlocked?: boolean;
     readonly password?: string;
+    readonly destinations?: Readonly<Record<string, FakeSwitchAnswer>>;
 }
 export interface FakeAuthApiOptions {
     readonly accessToken: () => string | null;
@@ -1768,6 +1823,7 @@ export interface FakeAuthApiOptions {
 export interface FakeServerSession {
     readonly id: string;
     readonly owner: string;
+    readonly principal: string;
     readonly rotation: number;
     readonly previous: number | null;
     readonly rotatedAt: number | null;
@@ -1787,8 +1843,9 @@ export declare class FakeAuthServer {
     sessions(): FakeServerSession[];
     sessionOf(accessToken: string | null): FakeServerSession | undefined;
     issuerOf(accessToken: string | null): FakeServerSession | undefined;
+    principalOf(accessToken: string | null): string | undefined;
     stepUp(accessToken: string | null): Pick<SessionTokens, "accessToken" | "expiresAtEpochMs">;
-    api(options: FakeAuthApiOptions): SessionApi<SessionUser, PasswordCredentials>;
+    api(options: FakeAuthApiOptions): SessionApi<SessionUser, PasswordCredentials, PendingAuthentication, unknown, string>;
 }
 ```
 

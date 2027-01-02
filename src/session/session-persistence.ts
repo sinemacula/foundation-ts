@@ -9,11 +9,11 @@
 import type { SessionTokens } from './session-tokens';
 
 /**
- * A persisted session: the tokens of one sign-in, under the lineage every
- * rotation of that sign-in keeps.
+ * A persisted session: the tokens of one sign-in or switch, under the lineage
+ * every rotation of it keeps.
  */
 export interface PersistedSession {
-    /** Marks the sign-in the session descends from, so a rotation is told apart from a new sign-in. */
+    /** Marks the sign-in or switch the session descends from, so a rotation is told apart from a new sign-in or switch. */
     readonly lineage: string;
 
     /** The session's tokens. */
@@ -34,8 +34,8 @@ export interface SessionSnapshot {
 
 /**
  * What a conditional write expects to find: a revision and the lineage stored
- * at it, so a write never lands on another sign-in's snapshot even when a store
- * reset reuses its revision.
+ * at it, so a write never lands on another sign-in's or switch's snapshot even
+ * when a store reset reuses its revision.
  */
 export interface SessionVersion {
     /** The expected revision. */

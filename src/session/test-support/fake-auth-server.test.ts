@@ -8,8 +8,10 @@
 import { describe, expect, it } from 'vitest';
 
 import { HttpError } from '../../http/http-error';
-import type { SessionApi } from '../session-api';
+import type { PasswordCredentials, SessionApi } from '../session-api';
+import type { PendingAuthentication, SwitchResult } from '../session-outcomes';
 import type { SessionTokens } from '../session-tokens';
+import type { SessionUser } from '../session-user';
 import type { FakeAuthServerOptions } from './fake-auth-server';
 import { FakeAuthServer } from './fake-auth-server';
 
@@ -19,13 +21,16 @@ const DEVICE = { uuid: 'device', os: 'macOS' };
 const REFUSED = new HttpError(401, 'Unauthenticated.');
 const MISSING_COOKIE = { kind: 'rejected', error: REFUSED, reason: 'missingCookie' };
 
+/** A gateway over the fake, switching to the destination it is given. */
+type SwitchingApi = SessionApi<SessionUser, PasswordCredentials, PendingAuthentication, unknown, string>;
+
 /** A server, its clock and one context's gateway. */
 interface Harness {
     /** The server. */
     readonly server: FakeAuthServer;
 
     /** The gateway. */
-    readonly api: SessionApi;
+    readonly api: SwitchingApi;
 
     /** Move the clock on. */
     readonly advance: (ms: number) => void;
@@ -72,6 +77,30 @@ async function signIn(
 }
 
 /**
+ * Switch to the destination through a gateway that switches.
+ */
+function switchTo(api: SwitchingApi, destination: string, refreshToken: string | null): Promise<SwitchResult> {
+    if (api.switch === undefined) {
+        throw new Error('Expected a gateway that switches.');
+    }
+
+    return api.switch(destination, refreshToken);
+}
+
+/**
+ * Switch to the destination and return the issued tokens.
+ */
+async function moveTo(api: SwitchingApi, destination: string, refreshToken: string | null): Promise<SessionTokens> {
+    const result = await switchTo(api, destination, refreshToken);
+
+    if (result.kind !== 'switched') {
+        throw new Error(`Expected a switch, got ${result.kind}.`);
+    }
+
+    return result.tokens;
+}
+
+/**
  * Refresh and return the issued tokens.
  */
 async function rotate(api: SessionApi, refreshToken: string | null): Promise<SessionTokens> {
@@ -94,7 +123,15 @@ describe('FakeAuthServer', () => {
             expiresAtEpochMs: 1_900_000,
         });
         expect(server.sessions()).toStrictEqual([
-            { id: 's1', owner: ALICE.email, rotation: 2, previous: null, rotatedAt: null, revoked: null },
+            {
+                id: 's1',
+                owner: ALICE.email,
+                principal: ALICE.email,
+                rotation: 2,
+                previous: null,
+                rotatedAt: null,
+                revoked: null,
+            },
         ]);
     });
 
@@ -230,6 +267,155 @@ describe('FakeAuthServer', () => {
             email: ALICE.email,
             name: null,
             permissions: [],
+        });
+    });
+
+    describe('switch', () => {
+        it('rotates the session and moves it to the destination, which the new bearer acts as', async () => {
+            const { server, api, bear } = harness();
+            const first = await signIn(api);
+            const moved = await moveTo(api, 'north', first.refreshToken);
+
+            expect(moved).toStrictEqual({
+                accessToken: 'access-s1-5',
+                refreshToken: 'refresh-s1-4',
+                expiresAtEpochMs: 1_900_000,
+            });
+            expect(server.session('s1')).toMatchObject({
+                owner: ALICE.email,
+                principal: 'north',
+                rotation: 4,
+                previous: 2,
+                rotatedAt: 1_000_000,
+                revoked: null,
+            });
+            expect(server.principalOf(moved.accessToken)).toBe('north');
+            expect(server.principalOf(first.accessToken)).toBe(ALICE.email);
+            expect(server.principalOf(null)).toBeUndefined();
+            expect(server.requests.at(-1)).toStrictEqual({
+                operation: 'switch',
+                bearer: null,
+                refreshToken: first.refreshToken,
+            });
+
+            bear(moved.accessToken);
+
+            await expect(api.currentUser()).resolves.toStrictEqual({
+                id: 'north',
+                email: ALICE.email,
+                name: null,
+                permissions: [],
+            });
+
+            bear(first.accessToken);
+
+            await expect(api.currentUser()).resolves.toHaveProperty('id', ALICE.email);
+        });
+
+        it("answers a refresh of the pre-switch token inside the grace window with the destination's rotation", async () => {
+            const { server, api } = harness();
+            const first = await signIn(api);
+            const moved = await moveTo(api, 'north', first.refreshToken);
+            const retried = await rotate(api, first.refreshToken);
+
+            expect(retried.refreshToken).toBe(moved.refreshToken);
+            expect(server.principalOf(retried.accessToken)).toBe('north');
+        });
+
+        it('keeps the identity that signed in as the one a sign-in supersedes', async () => {
+            const { server, api } = harness();
+            const first = await signIn(api);
+            const moved = await moveTo(api, 'north', first.refreshToken);
+
+            await signIn(api, ALICE, moved.refreshToken);
+
+            expect(server.session('s1')?.revoked).toBe('superseded');
+        });
+
+        it('refuses a step-up for a bearer issued before the session moved', async () => {
+            const { server, api } = harness();
+            const first = await signIn(api);
+            const moved = await moveTo(api, 'north', first.refreshToken);
+
+            expect(() => server.stepUp(first.accessToken)).toThrow(
+                expect.objectContaining({ name: 'HttpError', status: 401 }),
+            );
+            expect(server.principalOf(server.stepUp(moved.accessToken).accessToken)).toBe('north');
+        });
+
+        it.each([
+            ['a token two rotations old', 'replay', 'rotation_reuse'],
+            ['an unknown token', 'refresh-s9-1', null],
+        ])('refuses %s as a rejection', async (_label, presented, revoked) => {
+            const { server, api } = harness();
+            const first = await signIn(api);
+
+            await rotate(api, await rotate(api, first.refreshToken).then(tokens => tokens.refreshToken));
+
+            const result = await switchTo(api, 'north', presented === 'replay' ? first.refreshToken : presented);
+
+            expect(result).toStrictEqual({ kind: 'rejected', error: REFUSED });
+            expect(server.session('s1')?.revoked).toBe(revoked);
+        });
+
+        it('refuses a destination configured as refused, leaving the session as it was', async () => {
+            const { server, api } = harness({ destinations: { south: 'refused' } });
+            const first = await signIn(api);
+            const sessions = server.sessions();
+
+            await expect(switchTo(api, 'south', first.refreshToken)).resolves.toStrictEqual({
+                kind: 'destinationRefused',
+                error: new HttpError(403, 'The destination is not available.'),
+            });
+            expect(server.sessions()).toStrictEqual(sessions);
+        });
+
+        it('leaves the session pending for a destination configured as pending, its tokens refused', async () => {
+            const { server, api, bear } = harness({ destinations: { south: 'pending' } });
+            const first = await signIn(api);
+
+            await expect(switchTo(api, 'south', first.refreshToken)).resolves.toStrictEqual({
+                kind: 'interactionRequired',
+                pending: { credential: 'pending-s1', requires: ['mfa'] },
+            });
+            expect(server.session('s1')).toMatchObject({ principal: ALICE.email, revoked: 'pending' });
+
+            bear(first.accessToken);
+
+            await expect(api.currentUser()).rejects.toMatchObject({ status: 401 });
+            await expect(api.refresh(first.refreshToken)).resolves.toHaveProperty('kind', 'rejected');
+        });
+
+        it('switches, then loses the answer, for a destination configured as lost', async () => {
+            const { server, api } = harness({ transport: 'cookie', destinations: { south: 'lost' } });
+
+            await signIn(api);
+
+            await expect(switchTo(api, 'south', null)).rejects.toStrictEqual(new HttpError(502, 'Bad Gateway.'));
+            expect(server.session('s1')).toMatchObject({ principal: 'south', rotation: 4, previous: 2 });
+            expect(server.cookie).toBe('refresh-s1-4');
+        });
+
+        it('switches by the cookie in the shared jar, rotating it there', async () => {
+            const { server, api } = harness({ transport: 'cookie' });
+
+            await signIn(api);
+
+            await expect(moveTo(api, 'north', 'ignored')).resolves.toHaveProperty('refreshToken', null);
+            expect(server.cookie).toBe('refresh-s1-4');
+            expect(server.requests.at(-1)).toStrictEqual({
+                operation: 'switch',
+                bearer: null,
+                refreshToken: 'refresh-s1-2',
+            });
+        });
+
+        it('refuses a switch that arrives without the cookie as a missing cookie', async () => {
+            const { api } = harness({ transport: 'cookie' });
+
+            await api.logout(await signIn(api));
+
+            await expect(switchTo(api, 'north', null)).resolves.toStrictEqual(MISSING_COOKIE);
         });
     });
 
