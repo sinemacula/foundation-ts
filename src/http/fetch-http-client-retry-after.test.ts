@@ -164,6 +164,24 @@ describe('FetchHttpClient - Retry-After', () => {
             expect(fetchFn).toHaveBeenCalledTimes(3);
         });
 
+        it('measures an HTTP-date on a system clock faked after construction', async () => {
+            vi.useRealTimers();
+
+            const fetchFn = scripted([429, { 'retry-after': 'Sun, 06 Nov 1994 08:49:37 GMT' }], [200]);
+            const client = makeClient(fetchFn);
+
+            vi.useFakeTimers({ now: NOW });
+
+            const pending = client.get('/items');
+
+            await vi.advanceTimersByTimeAsync(6_999);
+            expect(fetchFn).toHaveBeenCalledOnce();
+
+            await vi.advanceTimersByTimeAsync(1);
+
+            await expect(pending).resolves.toStrictEqual(RECOVERED);
+        });
+
         it.each([502, 503, 504])('waits the Retry-After of a %s in place of the backoff', async status => {
             const fetchFn = scripted([status, { 'retry-after': '3' }], [200]);
             const delayFor = vi.fn(() => 10);
