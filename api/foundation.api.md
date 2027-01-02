@@ -1084,6 +1084,14 @@ export declare class ResourceClient<Value> {
 }
 ```
 
+## dist/query/resource-path.d.ts
+
+Exported as `@sinemacula/foundation/query/resource-path`.
+
+```ts
+export declare function resourcePath(path: string, id: string): string;
+```
+
 ## dist/realtime/exponential-backoff.d.ts
 
 Exported as `@sinemacula/foundation/realtime/exponential-backoff`.
