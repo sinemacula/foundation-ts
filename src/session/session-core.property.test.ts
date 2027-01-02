@@ -1,7 +1,8 @@
 /**
- * Property test of the session state machine: two contexts over one real
+ * Property tests of the session state machine: two contexts over one real
  * persistence and one authentication server, with every request and storage
- * effect run in a generated order.
+ * effect run in a generated order, hydrating when the steps say or on each
+ * other's writes.
  *
  * @author      Ben Carey <bdmc@sinemacula.co.uk>
  * @copyright   2026 Sine Macula Limited
@@ -26,7 +27,7 @@ import {
     replaceAccessToken,
     sessionIdentity,
 } from './session-core';
-import type { SessionPersistence, SessionSnapshot } from './session-persistence';
+import type { SessionClearResult, SessionPersistence, SessionSaveResult, SessionSnapshot } from './session-persistence';
 import type { SessionState } from './session-state';
 import type { SessionTokens } from './session-tokens';
 import { FakeAuthServer } from './test-support/fake-auth-server';
@@ -70,6 +71,12 @@ interface Ending {
     readonly operation: 'logout' | 'clear';
 }
 
+/** How a world's contexts learn of each other's writes. */
+interface WorldOptions {
+    /** Whether each write that lands makes the other contexts hydrate, as a storage event would, and reads answer a turn late. */
+    readonly notified?: boolean;
+}
+
 /** One context's state and the context its transitions run with. */
 interface Party {
     /** The context's state. */
@@ -105,7 +112,8 @@ class RecordingStorage extends MemoryStorage {
 
 /**
  * Two contexts, another writer and a clock over one store and one server, every
- * effect released by the scheduler.
+ * effect released by the scheduler, and each context told of the others' writes
+ * when notified.
  */
 class World {
     /** The shared storage. */
@@ -129,10 +137,18 @@ class World {
     /** Whether each transition started has settled. */
     readonly #settled: boolean[] = [];
 
+    /** Whether the contexts are told of each other's writes. */
+    readonly #notified: boolean;
+
     /** The clock. */
     #now = 0;
 
-    constructor(scheduler: fc.Scheduler, graceMs: number, transport: 'body' | 'cookie') {
+    constructor(
+        scheduler: fc.Scheduler,
+        graceMs: number,
+        transport: 'body' | 'cookie',
+        { notified = false }: WorldOptions = {},
+    ) {
         const exchangeLock = new InProcessSessionLock();
         let lineages = 0;
 
@@ -144,6 +160,7 @@ class World {
         };
 
         this.#scheduler = scheduler;
+        this.#notified = notified;
         this.server = new FakeAuthServer({
             now: () => this.#now,
             graceMs,
@@ -216,6 +233,50 @@ class World {
             default:
                 this.#start(loginWithCredentials(state, context, CREDENTIALS[operation]));
         }
+    }
+
+    /**
+     * Play the generated steps, assert users and tokens belong to their
+     * sessions once they have settled, then run and settle the ending.
+     */
+    async playOut(commands: readonly Command[], last: Ending | null): Promise<void> {
+        for (const step of commands) {
+            await this.play(step);
+        }
+
+        await this.drain();
+        this.expectUsersOwnTheirSessions();
+        this.expectTokensShareTheirSession();
+
+        if (last !== null) {
+            this.run(last.who, last.operation);
+            await this.drain();
+        }
+    }
+
+    /**
+     * Assert what holds once the world has settled: revisions only grow, every
+     * context holds the stored session, none after an ending sign-out or clear,
+     * users and tokens belong to their sessions, and no transition rejected.
+     */
+    async expectSettled(last: Ending | null): Promise<void> {
+        const stored = await this.stored();
+        const { revisions } = this.storage;
+
+        expect(revisions.filter((revision, index) => revision <= (revisions[index - 1] ?? 0))).toStrictEqual([]);
+
+        if (last !== null) {
+            expect(stored.session).toBeNull();
+        }
+
+        for (const { state } of Object.values(this.parties)) {
+            expect(state.accessToken).toBe(stored.session?.tokens.accessToken ?? null);
+            expect(state.refreshToken).toBe(stored.session?.tokens.refreshToken ?? null);
+        }
+
+        this.expectUsersOwnTheirSessions();
+        this.expectTokensShareTheirSession();
+        expect(this.failures).toStrictEqual([]);
     }
 
     /**
@@ -317,12 +378,37 @@ class World {
      */
     #scheduled(who: string): SessionPersistence {
         const persistence = this.#persistence;
-
-        return {
+        const scheduled: SessionPersistence = {
             load: () => this.#turn(`${who} load`).then(() => persistence.load()),
             saveIf: (expected, session) => this.#turn(`${who} save`).then(() => persistence.saveIf(expected, session)),
             clearIf: expected => this.#turn(`${who} clear`).then(() => persistence.clearIf(expected)),
         };
+
+        if (!this.#notified) {
+            return scheduled;
+        }
+
+        return {
+            load: () => scheduled.load().then(snapshot => this.#turn(`${who} answer`).then(() => snapshot)),
+            saveIf: (expected, session) => scheduled.saveIf(expected, session).then(result => this.#tell(who, result)),
+            clearIf: expected => scheduled.clearIf(expected).then(result => this.#tell(who, result)),
+        };
+    }
+
+    /**
+     * Tell every other context of a write that landed, as a storage event
+     * would; each hydrates once told.
+     */
+    #tell<T extends SessionSaveResult | SessionClearResult>(writer: string, result: T): T {
+        if (result.status !== 'changed') {
+            for (const [who, { state, context }] of Object.entries(this.parties)) {
+                if (who !== writer) {
+                    this.#start(this.#turn(`${who} told`).then(() => hydrateSession(state, context)));
+                }
+            }
+        }
+
+        return result;
     }
 
     /**
@@ -392,60 +478,50 @@ const final: fc.Arbitrary<Ending | null> = fc.option(
     fc.record({ who, operation: fc.constantFrom('logout' as const, 'clear' as const) }),
 );
 
+/**
+ * A property over every generated world, its steps and its ending, checked once
+ * they have played out.
+ */
+function everyWorld(
+    options: WorldOptions,
+    check: (world: World, last: Ending | null) => Promise<void>,
+): fc.IAsyncPropertyWithHooks<[fc.Scheduler, Command[], Ending | null, number, 'body' | 'cookie']> {
+    return fc.asyncProperty(
+        fc.scheduler(),
+        fc.array(command, { minLength: 2, maxLength: 16 }),
+        final,
+        fc.constantFrom(0, 30_000),
+        fc.constantFrom('body' as const, 'cookie' as const),
+        async (scheduler, commands, last, graceMs, transport) => {
+            const world = new World(scheduler, graceMs, transport, options);
+
+            await world.playOut(commands, last);
+            await check(world, last);
+        },
+    );
+}
+
 describe('session state machine', () => {
     it('keeps its invariants under every generated interleaving', async () => {
         await fc.assert(
-            fc.asyncProperty(
-                fc.scheduler(),
-                fc.array(command, { minLength: 2, maxLength: 16 }),
-                final,
-                fc.constantFrom(0, 30_000),
-                fc.constantFrom('body' as const, 'cookie' as const),
-                async (scheduler, commands, last, graceMs, transport) => {
-                    const world = new World(scheduler, graceMs, transport);
+            everyWorld({}, async (world, last) => {
+                world.run('a', 'hydrate');
+                world.run('b', 'hydrate');
+                await world.drain();
+                await world.expectSettled(last);
 
-                    for (const step of commands) {
-                        await world.play(step);
-                    }
+                const reused = world.server.sessions().filter(session => session.revoked === 'rotation_reuse');
 
-                    await world.drain();
-                    world.expectUsersOwnTheirSessions();
-                    world.expectTokensShareTheirSession();
-
-                    if (last !== null) {
-                        world.run(last.who, last.operation);
-                        await world.drain();
-                    }
-
-                    world.run('a', 'hydrate');
-                    world.run('b', 'hydrate');
-                    await world.drain();
-
-                    const stored = await world.stored();
-                    const { revisions } = world.storage;
-
-                    expect(
-                        revisions.filter((revision, index) => revision <= (revisions[index - 1] ?? 0)),
-                    ).toStrictEqual([]);
-                    expect(
-                        world.server.sessions().filter(session => session.revoked === 'rotation_reuse'),
-                    ).toStrictEqual([]);
-
-                    if (last !== null) {
-                        expect(stored.session).toBeNull();
-                    }
-
-                    for (const { state } of Object.values(world.parties)) {
-                        expect(state.accessToken).toBe(stored.session?.tokens.accessToken ?? null);
-                        expect(state.refreshToken).toBe(stored.session?.tokens.refreshToken ?? null);
-                    }
-
-                    world.expectUsersOwnTheirSessions();
-                    world.expectTokensShareTheirSession();
-                    expect(world.failures).toStrictEqual([]);
-                },
-            ),
+                expect(reused).toStrictEqual([]);
+            }),
             { seed: 20_261_117, numRuns: 5000 },
+        );
+    }, 60_000);
+
+    it('brings every context to the stored session when each hydrates on the writes of the others', async () => {
+        await fc.assert(
+            everyWorld({ notified: true }, (world, last) => world.expectSettled(last)),
+            { seed: 20_270_102, numRuns: 5000 },
         );
     }, 60_000);
 });

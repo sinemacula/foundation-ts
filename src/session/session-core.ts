@@ -98,7 +98,7 @@ export interface AccessTokenReplacement {
  * The bookkeeping the transitions keep for one state.
  */
 interface Ledger {
-    /** Advanced by every sign-in that installs a session, every sign-out and clear, and adopting another sign-in's session. */
+    /** Advanced by every sign-in that installs a session and every reset. */
     epoch: object;
 
     /** The session refreshes, user fetches and access-token replacements belong to, kept across a rotation and replaced by any other change. */
@@ -227,8 +227,8 @@ const SAVED = { kind: 'saved' } as const;
 const ADOPTED = { kind: 'adopted' } as const;
 
 /**
- * What persisting a rotated pair came to: saved and applied, superseded, or a
- * rotation of the session another context persisted first adopted instead.
+ * What persisting a rotated pair came to: saved and applied, superseded, or the
+ * session another context persisted first adopted instead.
  */
 type RotationSave = typeof SAVED | typeof ADOPTED | typeof SUPERSEDED;
 
@@ -268,7 +268,9 @@ export function createInitialSessionState<U extends SessionUser = SessionUser>()
  * other session replaces the state's and drops the user, so the caller
  * refetches it with {@link rehydrateSessionUser} once hydration has settled.
  * While the state holds a rotated pair that could not be persisted, hydration
- * retries persisting it instead. A persistence failure propagates.
+ * retries persisting it instead. A persistence failure propagates. Installing a
+ * sign-in's session, or signing out or clearing this state, after the call
+ * supersedes the hydration; adopting a persisted snapshot does not.
  */
 export async function hydrateSession<U extends SessionUser, C>(
     state: SessionState<U>,
@@ -873,8 +875,7 @@ async function storeRotation(
  * Persist a rotated pair at the expected version and apply it, or adopt the
  * session another context persisted first. A persistence failure propagates.
  *
- * @returns saved or adopted when the state still holds the rotated session,
- * otherwise superseded
+ * @returns saved or adopted while the turn still applies, otherwise superseded
  */
 async function saveRotation(
     scope: Scope,
@@ -1023,10 +1024,9 @@ async function overwrite(
  * Bring the state in line with a snapshot at another version. A rotation of the
  * held session updates its tokens only. A lower revision means the store was
  * reset, which signs the state out; any other session replaces the state's,
- * starting a new epoch and superseding the sign-in attempt current when the
- * adopting transition started. The state's own version changes nothing, so a
- * rotated pair that could not be persisted is never traded back for the spent
- * pair still stored.
+ * superseding the sign-in attempt current when the adopting transition started.
+ * The state's own version changes nothing, so a rotated pair that could not be
+ * persisted is never traded back for the spent pair still stored.
  */
 function adopt(scope: Scope, snapshot: SessionSnapshot, attempt: object): void {
     const { state, ledger } = scope;
@@ -1050,7 +1050,6 @@ function adopt(scope: Scope, snapshot: SessionSnapshot, attempt: object): void {
 
     if (session !== null || state.accessToken !== null) {
         replaceSession(state, ledger, session);
-        advance(ledger);
 
         if (ledger.signInAttempt === attempt) {
             ledger.signInAttempt = {};
@@ -1133,7 +1132,7 @@ function isSameVersion(left: SessionVersion, right: SessionVersion): boolean {
 }
 
 /**
- * Start a new epoch, superseding every transition started before it.
+ * Start a new epoch, superseding every hydration requested before it.
  */
 function advance(ledger: Ledger): object {
     ledger.epoch = {};
