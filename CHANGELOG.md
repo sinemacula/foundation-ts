@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.7.0](https://github.com/sinemacula/foundation-ts/compare/v0.6.0...v0.7.0) (2027-01-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* skip the refresh on a step-up challenge and accept the new access token ([#135](https://github.com/sinemacula/foundation-ts/issues/135))
+* **http:** let kernels enable the GET retry and honour Retry-After ([#134](https://github.com/sinemacula/foundation-ts/issues/134))
+* **http:** expose response headers from HttpClient and HttpError ([#133](https://github.com/sinemacula/foundation-ts/issues/133))
+* **session:** let a session gateway type its pending sign-in details ([#132](https://github.com/sinemacula/foundation-ts/issues/132))
+* **session:** report missing refresh cookies through gateway reasons ([#131](https://github.com/sinemacula/foundation-ts/issues/131))
+* **query:** report whether a length-aware total is capped ([#128](https://github.com/sinemacula/foundation-ts/issues/128))
+
+### Features
+
+* **http:** expose response headers from HttpClient and HttpError ([#133](https://github.com/sinemacula/foundation-ts/issues/133)) ([3ad0c71](https://github.com/sinemacula/foundation-ts/commit/3ad0c7186ea91c45994d3222f3b97cb2ed459991))
+* **http:** let kernels enable the GET retry and honour Retry-After ([#134](https://github.com/sinemacula/foundation-ts/issues/134)) ([463f746](https://github.com/sinemacula/foundation-ts/commit/463f7460984a130828029f566953ad18f08517b7))
+* **http:** send the active locale as Accept-Language ([#129](https://github.com/sinemacula/foundation-ts/issues/129)) ([e640990](https://github.com/sinemacula/foundation-ts/commit/e64099031c3bcf6169f7782cdbc62de034e4f37e))
+* **query:** export the resource path builder ([#130](https://github.com/sinemacula/foundation-ts/issues/130)) ([30566df](https://github.com/sinemacula/foundation-ts/commit/30566df2a7e9c05a3e4e04ca55df1ef9975d337a))
+* **session:** let a session gateway return details with a completed sign-in ([#140](https://github.com/sinemacula/foundation-ts/issues/140)) ([cef03e7](https://github.com/sinemacula/foundation-ts/commit/cef03e7136e8ccdd66d6544e2ffcc8467e6e2d14))
+* **session:** let a session gateway type its pending sign-in details ([#132](https://github.com/sinemacula/foundation-ts/issues/132)) ([52876f5](https://github.com/sinemacula/foundation-ts/commit/52876f52d72a016c4685bdd0e0836ab9fbfab5d4))
+* **session:** let a session switch to another of the person's accounts ([#149](https://github.com/sinemacula/foundation-ts/issues/149)) ([866d8b0](https://github.com/sinemacula/foundation-ts/commit/866d8b0721816d20fdea2ff6c294450e128b202f))
+* skip the refresh on a step-up challenge and accept the new access token ([#135](https://github.com/sinemacula/foundation-ts/issues/135)) ([d3c0466](https://github.com/sinemacula/foundation-ts/commit/d3c0466acc76cd6077e159bbd06f9b0c37e06d6f))
+
+
+### Bug Fixes
+
+* **query:** report whether a length-aware total is capped ([#128](https://github.com/sinemacula/foundation-ts/issues/128)) ([9567d5a](https://github.com/sinemacula/foundation-ts/commit/9567d5aa16ee0d20e41e99def8656a8d121cc162))
+* **session:** apply a hydration queued behind one that replaced the session ([#141](https://github.com/sinemacula/foundation-ts/issues/141)) ([d97cd23](https://github.com/sinemacula/foundation-ts/commit/d97cd23b0ee69053090bb6f97c26742bf0a1b59a))
+* **session:** hold the exchange lock until the sign-out that overtook a refresh has settled ([#143](https://github.com/sinemacula/foundation-ts/issues/143)) ([e2df872](https://github.com/sinemacula/foundation-ts/commit/e2df872c949777f575213cb05d051d76f22aa014))
+* **session:** persist a pair that could not be persisted only under the exchange lock ([#150](https://github.com/sinemacula/foundation-ts/issues/150)) ([1f3441e](https://github.com/sinemacula/foundation-ts/commit/1f3441e9d43a552c3a251b260f24eb482e0405ea))
+* **session:** report missing refresh cookies through gateway reasons ([#131](https://github.com/sinemacula/foundation-ts/issues/131)) ([9ccaccb](https://github.com/sinemacula/foundation-ts/commit/9ccaccb7b34ff543642fdca5b13dede9cf6a9c74))
+* **session:** stop a sign-out presenting a refresh token already spent ([#148](https://github.com/sinemacula/foundation-ts/issues/148)) ([b0fb4c5](https://github.com/sinemacula/foundation-ts/commit/b0fb4c5587bf27cdf5f77035c2916203c8ba4613))
+
 ## [0.6.0](https://github.com/sinemacula/foundation-ts/compare/v0.5.0...v0.6.0) (2026-12-30)
 
 
