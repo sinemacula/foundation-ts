@@ -40,6 +40,15 @@ const ROUTES = {
     'POST auth/sign-in': [200, { data: { access_token: 'access-1', expires_in: 3600, refresh_token: 'refresh-1' } }],
     'GET users/self': [200, { data: { id: 7, email: 'ada@example.test', first_name: 'Ada', last_name: 'Lovelace' } }],
     'POST auth/refresh': [200, { data: { access_token: 'access-2', expires_in: 3600, refresh_token: 'refresh-2' } }],
+    'GET widgets/1': [
+        200,
+        { data: { id: '1', name: 'Widget' } },
+        [
+            ['ETag', 'W/"1"'],
+            ['X-Trace', 'a'],
+            ['x-trace', 'b'],
+        ],
+    ],
     'GET orders': [
         422,
         {
@@ -82,12 +91,12 @@ function scriptedFetch(url, init) {
         return Promise.reject(new ScenarioError(`Unexpected request: ${init.method} ${url}`));
     }
 
-    const [status, body] = route;
+    const [status, body, headers = []] = route;
 
     return Promise.resolve({
         ok: status < 400,
         status,
-        headers: new Headers({ 'Content-Type': 'application/json' }),
+        headers: new Headers([['Content-Type', 'application/json'], ...headers]),
         text: () => Promise.resolve(JSON.stringify(body)),
     });
 }
@@ -192,6 +201,19 @@ async function validation() {
     return { name: error.name, status: error.status, message: error.message, errors: error.errors };
 }
 
+/** Read an entity tag and a repeated header through send. */
+async function responseHeaders() {
+    const http = new FetchHttpClient({ baseUrl: BASE_URL, fetchFn: scriptedFetch });
+    const { status, headers, body } = await http.send('GET', 'widgets/1');
+
+    assertEqual('response status', status, 200);
+    assertEqual('entity tag', headers['etag'], 'W/"1"');
+    assertEqual('repeated header', headers['x-trace'], 'a, b');
+    assertEqual('frozen headers', [Object.isFrozen(headers), Object.getPrototypeOf(headers)], [true, null]);
+
+    return { status, headers: { ...headers }, body };
+}
+
 /** Compile a list query and check it against the literal src produces. */
 function query() {
     const compiled = ApiQuery.create()
@@ -214,5 +236,11 @@ function query() {
  * Run every step in order and return the report.
  */
 export async function runScenario() {
-    return { boot: await boot(), session: await session(), validation: await validation(), query: query() };
+    return {
+        boot: await boot(),
+        session: await session(),
+        validation: await validation(),
+        responseHeaders: await responseHeaders(),
+        query: query(),
+    };
 }
