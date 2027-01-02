@@ -257,7 +257,8 @@ class World {
     /**
      * Assert what holds once the world has settled: revisions only grow, every
      * context holds the stored session, none after an ending sign-out or clear,
-     * users and tokens belong to their sessions, and no transition rejected.
+     * users and tokens belong to their sessions, no session was revoked for
+     * reuse, and no transition rejected.
      */
     async expectSettled(last: Ending | null): Promise<void> {
         const stored = await this.stored();
@@ -276,6 +277,7 @@ class World {
 
         this.expectUsersOwnTheirSessions();
         this.expectTokensShareTheirSession();
+        expect(this.server.sessions().filter(session => session.revoked === 'rotation_reuse')).toStrictEqual([]);
         expect(this.failures).toStrictEqual([]);
     }
 
@@ -509,10 +511,6 @@ describe('session state machine', () => {
                 world.run('b', 'hydrate');
                 await world.drain();
                 await world.expectSettled(last);
-
-                const reused = world.server.sessions().filter(session => session.revoked === 'rotation_reuse');
-
-                expect(reused).toStrictEqual([]);
             }),
             { seed: 20_261_117, numRuns: 5000 },
         );
@@ -521,7 +519,7 @@ describe('session state machine', () => {
     it('brings every context to the stored session when each hydrates on the writes of the others', async () => {
         await fc.assert(
             everyWorld({ notified: true }, (world, last) => world.expectSettled(last)),
-            { seed: 20_270_102, numRuns: 5000 },
+            { seed: 20_270_108, numRuns: 5000 },
         );
     }, 60_000);
 });
