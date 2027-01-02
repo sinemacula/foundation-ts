@@ -21,6 +21,7 @@ import {
     rehydrateSessionUser,
     replaceAccessToken,
     sessionIdentity,
+    switchSession,
 } from './session-core';
 import { SessionError } from './session-error';
 import type { SessionLock } from './session-lock';
@@ -30,6 +31,8 @@ import type {
     PendingAuthentication,
     RefreshOutcome,
     RefreshResult,
+    SwitchOutcome,
+    SwitchResult,
 } from './session-outcomes';
 import type {
     PersistedSession,
@@ -97,6 +100,21 @@ interface LoginCall<C> {
     readonly refreshToken: string | null;
 }
 
+/** The arguments of one switch call. */
+interface SwitchCall<S> {
+    /** The destination. */
+    readonly input: S;
+
+    /** The refresh token presented. */
+    readonly refreshToken: string | null;
+}
+
+/** A switch destination: the workspace the session moves to. */
+interface Workspace {
+    /** The workspace's handle. */
+    readonly workspace: string;
+}
+
 /** Credentials signing in with a one-time code. */
 interface CodeCredentials {
     /** The phone number. */
@@ -128,8 +146,12 @@ interface RecoveryDetails {
  * An in-memory {@link SessionApi} fake that records every call and replays
  * queued outcomes in order.
  */
-class FakeSessionApi<C = PasswordCredentials, P extends PendingAuthentication = PendingAuthentication, D = unknown>
-    implements SessionApi<SessionUser, C, P, D>
+class FakeSessionApi<
+    C = PasswordCredentials,
+    P extends PendingAuthentication = PendingAuthentication,
+    D = unknown,
+    S = Workspace,
+> implements SessionApi<SessionUser, C, P, D, S>
 {
     /** The calls made, by method name. */
     readonly calls: string[] = [];
@@ -140,6 +162,9 @@ class FakeSessionApi<C = PasswordCredentials, P extends PendingAuthentication = 
     /** The refresh token presented by every refresh call. */
     readonly refreshCalls: Array<string | null> = [];
 
+    /** The arguments of every switch call. */
+    readonly switchCalls: Array<SwitchCall<S>> = [];
+
     /** The tokens presented by every logout call. */
     readonly logoutCalls: SessionTokens[] = [];
 
@@ -148,6 +173,9 @@ class FakeSessionApi<C = PasswordCredentials, P extends PendingAuthentication = 
 
     /** The queued refresh outcomes. */
     readonly refreshes: Array<Queued<RefreshResult<P>>> = [];
+
+    /** The queued switch outcomes. */
+    readonly switches: Array<Queued<SwitchResult<P>>> = [];
 
     /** The queued user outcomes. */
     readonly users: Array<Queued<SessionUser>> = [];
@@ -173,6 +201,16 @@ class FakeSessionApi<C = PasswordCredentials, P extends PendingAuthentication = 
         this.refreshCalls.push(refreshToken);
 
         return take(this.refreshes);
+    }
+
+    /**
+     * Record a switch.
+     */
+    switch(input: S, refreshToken: string | null): Promise<SwitchResult<P>> {
+        this.calls.push('switch');
+        this.switchCalls.push({ input, refreshToken });
+
+        return take(this.switches);
     }
 
     /**
@@ -375,6 +413,8 @@ const MISSING_COOKIE = {
 const PENDING = { credential: 'pending', requires: ['mfa'] };
 const CHALLENGE: ChallengePending = { credential: 'challenge', requires: ['mfa'], factors: ['totp', 'sms'] };
 const RECOVERY: RecoveryDetails = { recoveryCodes: ['recovery-1', 'recovery-2'] };
+const NORTH: Workspace = { workspace: 'north' };
+const SOUTH: Workspace = { workspace: 'south' };
 
 /**
  * Build a token set.
@@ -404,17 +444,17 @@ interface Fixture<C = PasswordCredentials> {
     readonly persistence: FakePersistence;
 
     /** The context over the fakes. */
-    readonly context: SessionCoreContext<SessionUser, C>;
+    readonly context: SessionCoreContext<SessionUser, C, PendingAuthentication, unknown, Workspace>;
 }
 
 /**
  * Build a context whose sign-ins take the lineages `lineage-1`, `lineage-2` and
  * so on.
  */
-function contextOver<C, P extends PendingAuthentication, D>(
-    api: SessionApi<SessionUser, C, P, D>,
+function contextOver<C, P extends PendingAuthentication, D, S>(
+    api: SessionApi<SessionUser, C, P, D, S>,
     persistence: SessionPersistence,
-): SessionCoreContext<SessionUser, C, P, D> {
+): SessionCoreContext<SessionUser, C, P, D, S> {
     let sequence = 0;
 
     return {
@@ -503,6 +543,13 @@ function completed(suffix: string, overrides: Partial<SessionTokens> = {}, detai
 }
 
 /**
+ * Build a switch answer that issued the destination's tokens.
+ */
+function switched(suffix: string, overrides: Partial<SessionTokens> = {}): SwitchResult {
+    return { kind: 'switched', tokens: tokens(suffix, overrides) };
+}
+
+/**
  * Build sign-in options whose `onDetails` records each delivery.
  */
 function recording(received: unknown[]): LoginOptions {
@@ -569,6 +616,30 @@ function racedBy(persistence: FakePersistence, writes: Array<SessionTokens | nul
 
             return persistence.saveIf(expected, session);
         },
+    };
+}
+
+/**
+ * Wrap a persistence so the next conditional write, once answered, runs a task
+ * after the code awaiting that write resumes and before its own caller does.
+ */
+function interruptedAfter(persistence: FakePersistence, task: () => void): SessionPersistence {
+    let pending = true;
+
+    /** Run the task once, after the first answer's awaiting code resumes. */
+    function interrupt<T>(answer: Promise<T>): Promise<T> {
+        if (pending) {
+            pending = false;
+            void answer.then(() => queueMicrotask(task));
+        }
+
+        return answer;
+    }
+
+    return {
+        load: () => persistence.load(),
+        saveIf: (expected, session) => interrupt(persistence.saveIf(expected, session)),
+        clearIf: expected => interrupt(persistence.clearIf(expected)),
     };
 }
 
@@ -2970,6 +3041,1267 @@ describe('refreshSession', () => {
     });
 });
 
+describe('switchSession', () => {
+    it('reads the store, presents the refresh token, persists the switched session under a new lineage, then loads its user', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const identity = sessionIdentity(state);
+        api.switches.push(switched('b'));
+        api.users.push(BOB);
+
+        await expect(switchSession(state, context, NORTH)).resolves.toStrictEqual({ kind: 'switched' });
+        expect(api.switchCalls).toStrictEqual([{ input: NORTH, refreshToken: 'refresh-a' }]);
+        expect(api.calls).toStrictEqual(['switch', 'currentUser']);
+        expect(persistence.operations).toStrictEqual(['load', 'save@1:access-b']);
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: persisted('b', 'lineage-1') });
+        expect(state).toStrictEqual({ ...tokens('b'), user: BOB });
+        expect(sessionIdentity(state)).not.toBeNull();
+        expect(sessionIdentity(state)).not.toBe(identity);
+    });
+
+    it('holds the switched tokens without a user while the user loads, outside the exchange lock', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const user = deferred<SessionUser>();
+        api.switches.push(switched('b'));
+        api.refreshes.push({ kind: 'refreshed', tokens: tokens('c') });
+        api.users.push(user.promise);
+
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+
+        expect(state).toStrictEqual({ ...tokens('b'), user: null });
+        expect(persistence.snapshot.session).toStrictEqual(persisted('b', 'lineage-1'));
+        await expect(refreshSession(state, context)).resolves.toStrictEqual({ kind: 'refreshed' });
+
+        user.resolve(BOB);
+
+        await expect(switching).resolves.toStrictEqual({ kind: 'switched' });
+        expect(state).toStrictEqual({ ...tokens('c'), user: BOB });
+        expect(api.refreshCalls).toStrictEqual(['refresh-b']);
+    });
+
+    it('switches without a held refresh token, as with a cookie transport', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a', { refreshToken: null }));
+        api.switches.push(switched('b', { refreshToken: null }));
+        api.users.push(BOB);
+
+        await expect(switchSession(state, context, NORTH)).resolves.toStrictEqual({ kind: 'switched' });
+        expect(api.switchCalls).toStrictEqual([{ input: NORTH, refreshToken: null }]);
+        expect(persistence.snapshot.session).toStrictEqual({
+            lineage: 'lineage-1',
+            tokens: tokens('b', { refreshToken: null }),
+        });
+    });
+
+    it('makes no request while the state holds no session', async () => {
+        const { state, api, persistence, context } = fixture();
+
+        await expect(switchSession(state, context, NORTH)).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(api.calls).toStrictEqual([]);
+        expect(persistence.operations).toStrictEqual([]);
+    });
+
+    it('rejects a gateway that cannot switch before sending anything', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const gateway: SessionApi<SessionUser, PasswordCredentials, PendingAuthentication, unknown, Workspace> = {
+            login: (credentials, device, refreshToken) => api.login(credentials, device, refreshToken),
+            refresh: refreshToken => api.refresh(refreshToken),
+            logout: held => api.logout(held),
+            currentUser: () => api.currentUser(),
+        };
+
+        const error: unknown = await switchSession(state, { ...context, api: gateway }, NORTH).catch(
+            (caught: unknown) => caught,
+        );
+
+        expect(error).toBeInstanceOf(SessionError);
+        expect(error).toHaveProperty('message', 'The session gateway cannot switch sessions.');
+        expect(api.calls).toStrictEqual([]);
+        expect(persistence.operations).toStrictEqual([]);
+        expect(state).toStrictEqual({ ...tokens('a'), user: ALICE });
+    });
+
+    it.each([
+        ['an empty lineage', ''],
+        ['a lineage that is not a string', 42],
+    ])('rejects %s before sending anything', async (_label, lineage) => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+
+        const error: unknown = await switchSession(
+            state,
+            { ...context, createLineage: () => lineage as string },
+            NORTH,
+        ).catch((caught: unknown) => caught);
+
+        expect(error).toBeInstanceOf(SessionError);
+        expect(error).toHaveProperty('message', 'The session lineage must be a non-empty string.');
+        expect(api.calls).toStrictEqual([]);
+        expect(persistence.operations).toStrictEqual([]);
+        expect(state).toStrictEqual({ ...tokens('a'), user: ALICE });
+    });
+
+    it('presents the rotation another context persisted, then switches it', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        persistence.write(tokens('b'), HELD);
+        api.switches.push(switched('c'));
+        api.users.push(BOB);
+
+        await expect(switchSession(state, context, NORTH)).resolves.toStrictEqual({ kind: 'switched' });
+        expect(api.switchCalls).toStrictEqual([{ input: NORTH, refreshToken: 'refresh-b' }]);
+        expect(persistence.operations).toStrictEqual(['load', 'save@2:access-c']);
+        expect(state).toStrictEqual({ ...tokens('c'), user: BOB });
+    });
+
+    it.each([
+        ['another sign-in or switch', tokens('b'), { ...tokens('b'), user: null }],
+        ['a sign-out', null, { ...createInitialSessionState() }],
+    ])('is superseded, without a request, by %s another context persisted', async (_label, written, expected) => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        persistence.write(written);
+
+        await expect(switchSession(state, context, NORTH)).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(api.calls).toStrictEqual([]);
+        expect(state).toStrictEqual(expected);
+    });
+
+    it('reports a failure to read the store without a request, keeping the session', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const failure = new Error('unreadable');
+        persistence.loadFailure = failure;
+
+        await expect(switchSession(state, context, NORTH)).resolves.toStrictEqual({ kind: 'failed', error: failure });
+        expect(api.calls).toStrictEqual([]);
+        expect(state).toStrictEqual({ ...tokens('a'), user: ALICE });
+    });
+
+    it('is superseded without a request when a sign-out overtakes its read', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const gate = deferred<undefined>();
+        persistence.loadGate = gate.promise;
+
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+        const clear = clearSession(state, context);
+
+        persistence.write(tokens('b'));
+        gate.resolve(undefined);
+        await clear;
+
+        await expect(switching).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(api.calls).toStrictEqual([]);
+        expect(state).toStrictEqual(createInitialSessionState());
+        expect(persistence.operations).toStrictEqual(['load', 'clear@1', 'clear@2']);
+    });
+
+    it('reports a rejected exchange lock as a failure, without a request', async () => {
+        const { state, api, context } = await signedIn(tokens('a'));
+        const failure = new Error('lock unavailable');
+
+        await expect(
+            switchSession(state, { ...context, exchangeLock: { run: () => Promise.reject(failure) } }, NORTH),
+        ).resolves.toStrictEqual({ kind: 'failed', error: failure });
+        expect(api.calls).toStrictEqual([]);
+    });
+
+    it('runs under the context exchange lock', async () => {
+        const { state, api, context } = await signedIn(tokens('a'));
+        const exchangeLock = new CountingLock();
+        api.switches.push(switched('b'));
+        api.users.push(BOB);
+
+        await switchSession(state, { ...context, exchangeLock }, NORTH);
+
+        expect(exchangeLock.runs).toBe(1);
+    });
+
+    it('persists a pair a failed save left unsaved before presenting it', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        api.refreshes.push({ kind: 'refreshed', tokens: tokens('b') });
+        api.switches.push(switched('c'));
+        api.users.push(BOB);
+        persistence.saveFailure = new Error('quota');
+        await refreshSession(state, context);
+
+        await expect(switchSession(state, context, NORTH)).resolves.toStrictEqual({ kind: 'switched' });
+        expect(api.switchCalls).toStrictEqual([{ input: NORTH, refreshToken: 'refresh-b' }]);
+        expect(persistence.operations).toStrictEqual(['load', 'save@1:access-b', 'save@1:access-b', 'save@2:access-c']);
+        expect(persistence.snapshot).toStrictEqual({ revision: 3, session: persisted('c', 'lineage-1') });
+    });
+
+    it('reports a pair that still cannot be persisted without a request', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const failure = new Error('still full');
+        api.refreshes.push({ kind: 'refreshed', tokens: tokens('b') });
+        persistence.saveFailure = new Error('quota');
+        await refreshSession(state, context);
+        persistence.saveFailure = failure;
+
+        await expect(switchSession(state, context, NORTH)).resolves.toStrictEqual({ kind: 'failed', error: failure });
+        expect(api.switchCalls).toStrictEqual([]);
+        expect(state).toStrictEqual({ ...tokens('b'), user: ALICE });
+    });
+
+    it('is superseded, without a request, by another sign-in found instead of persisting an unsaved pair', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        api.refreshes.push({ kind: 'refreshed', tokens: tokens('b') });
+        persistence.saveFailure = new Error('quota');
+        await refreshSession(state, context);
+        persistence.write(tokens('c'));
+
+        await expect(switchSession(state, context, NORTH)).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(api.switchCalls).toStrictEqual([]);
+        expect(state).toStrictEqual({ ...tokens('c'), user: null });
+    });
+
+    it('is superseded without a request when a clear overtakes the persisting of an unsaved pair', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const gate = deferred<undefined>();
+        api.refreshes.push({ kind: 'refreshed', tokens: tokens('b') });
+        persistence.saveFailure = new Error('quota');
+        await refreshSession(state, context);
+        persistence.saveGate = gate.promise;
+
+        const hydrate = hydrateSession(state, context);
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+        const clear = clearSession(state, context);
+
+        gate.resolve(undefined);
+        await Promise.all([hydrate, clear]);
+
+        await expect(switching).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(api.switchCalls).toStrictEqual([]);
+        expect(persistence.snapshot).toStrictEqual({ revision: 3, session: null });
+    });
+
+    it.each([
+        ['a pending session', { kind: 'interactionRequired', pending: PENDING }],
+        ['a refused refresh credential', REJECTED],
+        ['a refresh credential refused for a missing cookie', MISSING_COOKIE],
+        ['an unconfirmed switch', { kind: 'unconfirmed', error: new HttpError(502, 'Bad Gateway.') }],
+    ] as const)('clears the session from state and persistence, without a sign-out, on %s', async (_label, result) => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        api.switches.push(result);
+
+        await expect(switchSession(state, context, NORTH)).resolves.toStrictEqual(result);
+        expect(state).toStrictEqual(createInitialSessionState());
+        expect(sessionIdentity(state)).toBeNull();
+        expect(persistence.operations).toStrictEqual(['load', 'clear@1']);
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: null });
+        expect(api.calls).toStrictEqual(['switch']);
+
+        await hydrateSession(state, context);
+
+        expect(state).toStrictEqual(createInitialSessionState());
+    });
+
+    it("hands back a gateway's pending details unchanged, clearing the session", async () => {
+        const api = new FakeSessionApi<PasswordCredentials, ChallengePending>();
+        const persistence = new FakePersistence();
+        const state = createInitialSessionState();
+        const context = contextOver(api, persistence);
+        persistence.snapshot = { revision: 1, session: persisted('a') };
+        await hydrateSession(state, context);
+        api.switches.push({ kind: 'interactionRequired', pending: CHALLENGE });
+
+        const outcome = await switchSession(state, context, NORTH);
+
+        expect(outcome).toStrictEqual({ kind: 'interactionRequired', pending: CHALLENGE });
+        expect(outcome.kind === 'interactionRequired' ? outcome.pending.factors : []).toStrictEqual(['totp', 'sms']);
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: null });
+    });
+
+    it.each([
+        ['a refused destination', { kind: 'destinationRefused', error: new HttpError(403, 'Forbidden.') }],
+        ['a transient failure', { kind: 'retryable', error: new HttpError(429, 'Too Many Requests.') }],
+        ['a failure', { kind: 'failed', error: new HttpError(422, 'Unprocessable.') }],
+    ] as const)('keeps the session and its user on %s', async (_label, result) => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const identity = sessionIdentity(state);
+        api.switches.push(result);
+
+        await expect(switchSession(state, context, NORTH)).resolves.toStrictEqual(result);
+        expect(state).toStrictEqual({ ...tokens('a'), user: ALICE });
+        expect(sessionIdentity(state)).toBe(identity);
+        expect(persistence.operations).toStrictEqual(['load']);
+        expect(api.calls).toStrictEqual(['switch']);
+    });
+
+    it.each([
+        ['body', tokens('a'), []],
+        ['cookie', tokens('a', { refreshToken: null }), [tokens('a', { refreshToken: null })]],
+    ])(
+        'treats a failure the gateway throws as unconfirmed, clearing the session, in %s transport',
+        async (_label, held, logouts) => {
+            const { state, api, persistence, context } = await signedIn(held);
+            const failure = new NetworkError('offline');
+            api.switches.push(failure);
+            api.logouts.push(new Error('offline'));
+
+            await expect(switchSession(state, context, NORTH)).resolves.toStrictEqual({
+                kind: 'unconfirmed',
+                error: failure,
+            });
+            expect(state).toStrictEqual(createInitialSessionState());
+            expect(persistence.snapshot).toStrictEqual({ revision: 2, session: null });
+            expect(api.logoutCalls).toStrictEqual(logouts);
+        },
+    );
+
+    it('signs an unconfirmed switch that presented no refresh token out once its clear lands, holding the exchange lock', async () => {
+        const held = tokens('a', { refreshToken: null });
+        const { state, other, api, persistence, context } = await twoSignedIn(held);
+        const gate = deferred<undefined>();
+        const logout = deferred<undefined>();
+        api.switches.push({ kind: 'unconfirmed', error: new HttpError(502, 'Bad Gateway.') });
+        api.logouts.push(logout.promise);
+        persistence.clearGate = gate.promise;
+
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+        const next = refreshSession(other, context);
+
+        await flush();
+        expect(api.logoutCalls).toStrictEqual([]);
+
+        gate.resolve(undefined);
+        await flush();
+
+        expect(api.logoutCalls).toStrictEqual([held]);
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: null });
+        await expect(settles(next)).resolves.toBe(false);
+
+        logout.resolve(undefined);
+
+        await expect(switching).resolves.toStrictEqual({
+            kind: 'unconfirmed',
+            error: new HttpError(502, 'Bad Gateway.'),
+        });
+        await expect(next).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(api.calls).toStrictEqual(['switch', 'logout']);
+    });
+
+    it('signs an unconfirmed switch that presented no refresh token out when its clear fails, reporting the failure', async () => {
+        const held = tokens('a', { refreshToken: null });
+        const { state, api, persistence, context } = await signedIn(held);
+        const failure = new Error('unavailable');
+        api.switches.push({ kind: 'unconfirmed', error: new NetworkError('offline') });
+        persistence.clearFailure = failure;
+
+        await expect(switchSession(state, context, NORTH)).resolves.toStrictEqual({ kind: 'failed', error: failure });
+        expect(state).toStrictEqual(createInitialSessionState());
+        expect(persistence.snapshot).toStrictEqual({ revision: 1, session: { lineage: HELD, tokens: held } });
+        expect(api.logoutCalls).toStrictEqual([held]);
+    });
+
+    it.each([
+        ['a clear', clearSession],
+        ['a sign-out', logoutSession],
+    ])(
+        'signs an unconfirmed switch that presented no refresh token out once %s that overtook it settles, in its place',
+        async (_label, end) => {
+            const { state, api, persistence, context } = await signedIn(tokens('a', { refreshToken: null }));
+            const response = deferred<SwitchResult>();
+            const gate = deferred<undefined>();
+            api.switches.push(response.promise);
+
+            const switching = switchSession(state, context, NORTH);
+
+            await flush();
+            persistence.clearGate = gate.promise;
+            const ending = end(state, context);
+
+            response.resolve({ kind: 'unconfirmed', error: new NetworkError('offline') });
+
+            await expect(settles(switching)).resolves.toBe(false);
+            expect(api.logoutCalls).toStrictEqual([]);
+
+            gate.resolve(undefined);
+            await ending;
+
+            await expect(switching).resolves.toStrictEqual({ kind: 'superseded' });
+            expect(api.logoutCalls).toStrictEqual([tokens('a', { refreshToken: null })]);
+            expect(persistence.snapshot).toStrictEqual({ revision: 2, session: null });
+        },
+    );
+
+    it('keeps the switched session without a user when the user cannot be loaded', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const identity = sessionIdentity(state);
+        const failure = new NetworkError('offline');
+        api.switches.push(switched('b'));
+        api.users.push(failure, BOB);
+
+        await expect(switchSession(state, context, NORTH)).resolves.toStrictEqual({
+            kind: 'switchedWithoutUser',
+            error: failure,
+        });
+        expect(state).toStrictEqual({ ...tokens('b'), user: null });
+        expect(sessionIdentity(state)).not.toBe(identity);
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: persisted('b', 'lineage-1') });
+
+        await rehydrateSessionUser(state, context);
+
+        expect(state.user).toStrictEqual(BOB);
+    });
+
+    it.each<[string, (fixture: SharedFixture) => void, SwitchOutcome, SessionState, SessionState]>([
+        [
+            'switched',
+            ({ api }) => {
+                api.switches.push(switched('b'));
+                api.users.push(BOB);
+            },
+            { kind: 'switched' },
+            { ...tokens('b'), user: BOB },
+            { ...tokens('b'), user: null },
+        ],
+        [
+            'switched without its user',
+            ({ api }) => {
+                api.switches.push(switched('b'));
+                api.users.push(new NetworkError('offline'));
+            },
+            { kind: 'switchedWithoutUser', error: new NetworkError('offline') },
+            { ...tokens('b'), user: null },
+            { ...tokens('b'), user: null },
+        ],
+        [
+            'left pending',
+            ({ api }) => api.switches.push({ kind: 'interactionRequired', pending: PENDING }),
+            { kind: 'interactionRequired', pending: PENDING },
+            createInitialSessionState(),
+            createInitialSessionState(),
+        ],
+        [
+            'rejected',
+            ({ api }) => api.switches.push(REJECTED),
+            REJECTED,
+            createInitialSessionState(),
+            createInitialSessionState(),
+        ],
+        [
+            'unconfirmed',
+            ({ api }) => api.switches.push(new NetworkError('offline')),
+            { kind: 'unconfirmed', error: new NetworkError('offline') },
+            createInitialSessionState(),
+            createInitialSessionState(),
+        ],
+        ...(['destinationRefused', 'retryable', 'failed'] as const).map(
+            (kind): [string, (fixture: SharedFixture) => void, SwitchOutcome, SessionState, SessionState] => [
+                kind,
+                ({ api }) => api.switches.push({ kind, error: new HttpError(403, 'Forbidden.') }),
+                { kind, error: new HttpError(403, 'Forbidden.') },
+                { ...tokens('a'), user: ALICE },
+                { ...tokens('a'), user: ALICE },
+            ],
+        ),
+        [
+            'failed to persist',
+            ({ api, persistence }) => {
+                api.switches.push(switched('b'));
+                persistence.saveFailure = new Error('quota');
+            },
+            { kind: 'failed', error: new Error('quota') },
+            createInitialSessionState(),
+            createInitialSessionState(),
+        ],
+        [
+            'failed to clear',
+            ({ api, persistence }) => {
+                api.switches.push(REJECTED);
+                persistence.clearFailure = new Error('unavailable');
+            },
+            { kind: 'failed', error: new Error('unavailable') },
+            createInitialSessionState(),
+            { ...tokens('a'), user: ALICE },
+        ],
+        [
+            'superseded',
+            ({ persistence }) => persistence.write(tokens('c')),
+            { kind: 'superseded' },
+            { ...tokens('c'), user: null },
+            { ...tokens('c'), user: null },
+        ],
+    ])(
+        'leaves another context sharing the store in step once %s',
+        async (_label, arrange, outcome, expected, adopted) => {
+            const fixture = await twoSignedIn(tokens('a'));
+            const { state, other, context } = fixture;
+            other.user = ALICE;
+            arrange(fixture);
+
+            await expect(switchSession(state, context, NORTH)).resolves.toStrictEqual(outcome);
+            await hydrateSession(other, context);
+
+            expect(state).toStrictEqual(expected);
+            expect(other).toStrictEqual(adopted);
+        },
+    );
+
+    it('resets the state, then signs the switched session out, when it cannot be persisted', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const failure = new Error('quota');
+        const logout = deferred<undefined>();
+        api.switches.push(switched('b'));
+        api.logouts.push(logout.promise);
+        persistence.saveFailure = failure;
+
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+
+        expect(api.logoutCalls).toStrictEqual([tokens('b')]);
+        expect(state).toStrictEqual(createInitialSessionState());
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: null });
+
+        logout.resolve(undefined);
+
+        await expect(switching).resolves.toStrictEqual({ kind: 'failed', error: failure });
+        expect(persistence.operations).toStrictEqual(['load', 'save@1:access-b', 'clear@1']);
+        expect(api.calls).toStrictEqual(['switch', 'logout']);
+    });
+
+    it('still signs the switched session out and reports the save failure when the reset cannot clear the store', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const failure = new Error('quota');
+        api.switches.push(switched('b'));
+        api.logouts.push(new Error('offline'));
+        persistence.saveFailure = failure;
+        persistence.clearFailure = new Error('unavailable');
+
+        await expect(switchSession(state, context, NORTH)).resolves.toStrictEqual({ kind: 'failed', error: failure });
+        expect(state).toStrictEqual(createInitialSessionState());
+        expect(api.logoutCalls).toStrictEqual([tokens('b')]);
+        expect(persistence.snapshot).toStrictEqual({ revision: 1, session: persisted('a') });
+    });
+
+    it.each([
+        ['a pending session', { kind: 'interactionRequired', pending: PENDING }],
+        ['a refused refresh credential', REJECTED],
+        ['an unconfirmed switch', { kind: 'unconfirmed', error: new NetworkError('offline') }],
+    ] as const)(
+        'discards the session from state and reports the failure when %s cannot be cleared from the store',
+        async (_label, result) => {
+            const { state, api, persistence, context } = await signedIn(tokens('a'));
+            const failure = new Error('unavailable');
+            api.switches.push(result);
+            persistence.clearFailure = failure;
+
+            await expect(switchSession(state, context, NORTH)).resolves.toStrictEqual({
+                kind: 'failed',
+                error: failure,
+            });
+            expect(state).toStrictEqual(createInitialSessionState());
+            expect(persistence.snapshot).toStrictEqual({ revision: 1, session: persisted('a') });
+            expect(api.logoutCalls).toStrictEqual([]);
+
+            await hydrateSession(state, context);
+
+            expect(state).toStrictEqual(createInitialSessionState());
+        },
+    );
+
+    it('writes the switched session over a later rotation of the presented session persisted meanwhile', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const gate = deferred<undefined>();
+        api.switches.push(switched('b'));
+        api.users.push(BOB);
+        persistence.saveGate = gate.promise;
+
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+        persistence.write(tokens('x'), HELD);
+        gate.resolve(undefined);
+
+        await expect(switching).resolves.toStrictEqual({ kind: 'switched' });
+        expect(persistence.operations).toStrictEqual(['load', 'save@1:access-b', 'save@2:access-b']);
+        expect(persistence.snapshot).toStrictEqual({ revision: 3, session: persisted('b', 'lineage-1') });
+        expect(state).toStrictEqual({ ...tokens('b'), user: BOB });
+    });
+
+    it.each([
+        ['a pending session', { kind: 'interactionRequired', pending: PENDING }],
+        ['a refused refresh credential', REJECTED],
+        ['an unconfirmed switch', { kind: 'unconfirmed', error: new NetworkError('offline') }],
+    ] as const)(
+        'clears %s over a later rotation of the presented session persisted meanwhile',
+        async (_label, result) => {
+            const { state, api, persistence, context } = await signedIn(tokens('a'));
+            const gate = deferred<undefined>();
+            api.switches.push(result);
+            persistence.clearGate = gate.promise;
+
+            const switching = switchSession(state, context, NORTH);
+
+            await flush();
+            persistence.write(tokens('x'), HELD);
+            gate.resolve(undefined);
+
+            await expect(switching).resolves.toStrictEqual(result);
+            expect(persistence.operations).toStrictEqual(['load', 'clear@1', 'clear@2']);
+            expect(persistence.snapshot).toStrictEqual({ revision: 3, session: null });
+            expect(state).toStrictEqual(createInitialSessionState());
+        },
+    );
+
+    it('keeps the later rotation it cleared over as its version when the clear then fails, never adopting it', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const compared = deferred<undefined>();
+        const answered = deferred<undefined>();
+        const failure = new Error('unavailable');
+        api.switches.push({ kind: 'unconfirmed', error: new NetworkError('offline') });
+        persistence.clearGate = compared.promise;
+        persistence.clearAnswerGate = answered.promise;
+
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+        persistence.write(tokens('x'), HELD);
+        compared.resolve(undefined);
+        await flush();
+        persistence.clearFailure = failure;
+        answered.resolve(undefined);
+
+        await expect(switching).resolves.toStrictEqual({ kind: 'failed', error: failure });
+        expect(state).toStrictEqual(createInitialSessionState());
+
+        await hydrateSession(state, context);
+
+        expect(state).toStrictEqual(createInitialSessionState());
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: persisted('x') });
+    });
+
+    it.each([
+        ['another sign-in', tokens('x'), { ...tokens('x'), user: null }],
+        ['a sign-out', null, { ...createInitialSessionState() }],
+    ])(
+        'adopts %s another context persisted before the switched session, signing the switched session out',
+        async (_label, written, expected) => {
+            const { state, api, persistence, context } = await signedIn(tokens('a'));
+            const gate = deferred<undefined>();
+            api.switches.push(switched('b'));
+            persistence.saveGate = gate.promise;
+
+            const switching = switchSession(state, context, NORTH);
+
+            await flush();
+            persistence.write(written);
+            gate.resolve(undefined);
+
+            await expect(switching).resolves.toStrictEqual({ kind: 'superseded' });
+            expect(state).toStrictEqual(expected);
+            expect(persistence.operations).toStrictEqual(['load', 'save@1:access-b']);
+            expect(api.logoutCalls).toStrictEqual([tokens('b')]);
+        },
+    );
+
+    it.each([
+        ['a pending session', { kind: 'interactionRequired', pending: PENDING }],
+        ['a refused refresh credential', REJECTED],
+        ['an unconfirmed switch', { kind: 'unconfirmed', error: new NetworkError('offline') }],
+    ] as const)('adopts another sign-in persisted before %s could be cleared', async (_label, result) => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const gate = deferred<undefined>();
+        api.switches.push(result);
+        persistence.clearGate = gate.promise;
+
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+        persistence.write(tokens('x'));
+        gate.resolve(undefined);
+
+        await expect(switching).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(state).toStrictEqual({ ...tokens('x'), user: null });
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: persisted('x', OTHER) });
+        expect(api.logoutCalls).toStrictEqual([]);
+    });
+
+    it('signs the state out, adopting nothing, when the store was reset beneath it before the switched session persisted', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'), 5);
+        const gate = deferred<undefined>();
+        api.switches.push(switched('b'));
+        persistence.saveGate = gate.promise;
+
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+        persistence.snapshot = { revision: 2, session: persisted('x') };
+        gate.resolve(undefined);
+
+        await expect(switching).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(state).toStrictEqual(createInitialSessionState());
+        expect(api.logoutCalls).toStrictEqual([tokens('b')]);
+    });
+
+    it('adopts nothing it met while persisting once a clear in this context overtook it', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const gate = deferred<undefined>();
+        api.switches.push(switched('b'));
+        persistence.saveGate = gate.promise;
+
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+        const clear = clearSession(state, context);
+
+        persistence.write(tokens('x'));
+        gate.resolve(undefined);
+        await clear;
+
+        await expect(switching).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(state).toStrictEqual(createInitialSessionState());
+        expect(persistence.operations).toStrictEqual(['load', 'save@1:access-b', 'clear@1', 'clear@2']);
+        expect(persistence.snapshot).toStrictEqual({ revision: 3, session: null });
+        expect(api.logoutCalls).toStrictEqual([tokens('b')]);
+    });
+
+    it('clears from the later rotation it found once a clear in this context overtook the write over it', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const gate = deferred<undefined>();
+        api.switches.push(switched('b'));
+        persistence.saveGate = gate.promise;
+
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+        persistence.write(tokens('x'), HELD);
+        const clear = clearSession(state, context);
+
+        gate.resolve(undefined);
+        await clear;
+
+        await expect(switching).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(persistence.operations).toStrictEqual(['load', 'save@1:access-b', 'clear@2']);
+        expect(persistence.snapshot).toStrictEqual({ revision: 3, session: null });
+        expect(api.logoutCalls).toStrictEqual([tokens('b')]);
+    });
+
+    it.each([
+        ['a switched session', switched('b'), ['load', 'clear@1'], [tokens('b')]],
+        [
+            'a pending session',
+            { kind: 'interactionRequired', pending: PENDING },
+            ['load', 'clear@1', 'load'],
+            [tokens('a')],
+        ],
+        ['a refused refresh credential', REJECTED, ['load', 'clear@1', 'load'], [tokens('a')]],
+        [
+            'an unconfirmed switch',
+            { kind: 'unconfirmed', error: new NetworkError('offline') },
+            ['load', 'clear@1', 'load'],
+            [tokens('a', { refreshToken: null })],
+        ],
+        [
+            'a refused destination',
+            { kind: 'destinationRefused', error: new HttpError(403, 'Forbidden.') },
+            ['load', 'clear@1', 'load'],
+            [tokens('a')],
+        ],
+        [
+            'a transient failure',
+            { kind: 'retryable', error: new NetworkError('offline') },
+            ['load', 'clear@1', 'load'],
+            [tokens('a')],
+        ],
+        [
+            'a failure',
+            { kind: 'failed', error: new HttpError(422, 'Unprocessable.') },
+            ['load', 'clear@1', 'load'],
+            [tokens('a')],
+        ],
+    ] as const)(
+        'is superseded by a sign-out during a request answered with %s, signing out a switched session in its place',
+        async (_label, result, operations, logouts) => {
+            const { state, api, persistence, context } = await signedIn(tokens('a'));
+            const response = deferred<SwitchResult>();
+            api.switches.push(response.promise);
+
+            const switching = switchSession(state, context, NORTH);
+
+            await flush();
+            const logout = logoutSession(state, context);
+
+            response.resolve(result);
+            await logout;
+
+            await expect(switching).resolves.toStrictEqual({ kind: 'superseded' });
+            expect(state).toStrictEqual(createInitialSessionState());
+            expect(persistence.operations).toStrictEqual(operations);
+            expect(persistence.snapshot).toStrictEqual({ revision: 2, session: null });
+            expect(api.logoutCalls).toStrictEqual(logouts);
+        },
+    );
+
+    it.each([
+        ['lands', null, ['load', 'clear@1', 'clear@2', 'load'], 3],
+        ['fails', new Error('unavailable'), ['load', 'clear@1', 'clear@1', 'load'], 2],
+    ])(
+        'is superseded by a sign-out while the clear of a pending session %s',
+        async (_label, failure, operations, revision) => {
+            const { state, api, persistence, context } = await signedIn(tokens('a'));
+            const gate = deferred<undefined>();
+            api.switches.push({ kind: 'interactionRequired', pending: PENDING });
+            persistence.clearGate = gate.promise;
+            persistence.clearFailure = failure;
+
+            const switching = switchSession(state, context, NORTH);
+
+            await flush();
+            const logout = logoutSession(state, context);
+
+            gate.resolve(undefined);
+            await logout;
+
+            await expect(switching).resolves.toStrictEqual({ kind: 'superseded' });
+            expect(state).toStrictEqual(createInitialSessionState());
+            expect(persistence.operations).toStrictEqual(operations);
+            expect(persistence.snapshot).toStrictEqual({ revision, session: null });
+            expect(api.logoutCalls).toStrictEqual([tokens('a')]);
+        },
+    );
+
+    it.each([
+        ['lands', null, ['load', 'clear@1', 'clear@2', 'load'], 3],
+        ['fails', new Error('unavailable'), ['load', 'clear@1', 'clear@1', 'load'], 2],
+    ])(
+        'leaves the refresh token out of a sign-out that overtakes an unconfirmed switch while its clear %s',
+        async (_label, failure, operations, revision) => {
+            const { state, api, persistence, context } = await signedIn(tokens('a'));
+            const gate = deferred<undefined>();
+            api.switches.push({ kind: 'unconfirmed', error: new NetworkError('offline') });
+            persistence.clearGate = gate.promise;
+            persistence.clearFailure = failure;
+
+            const switching = switchSession(state, context, NORTH);
+
+            await flush();
+            const logout = logoutSession(state, context);
+
+            gate.resolve(undefined);
+            await logout;
+
+            await expect(switching).resolves.toStrictEqual({ kind: 'superseded' });
+            expect(persistence.operations).toStrictEqual(operations);
+            expect(persistence.snapshot).toStrictEqual({ revision, session: null });
+            expect(api.logoutCalls).toStrictEqual([tokens('a', { refreshToken: null })]);
+        },
+    );
+
+    it('leaves the refresh token out of a sign-out whose clear fails once it overtook an unconfirmed switch', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const response = deferred<SwitchResult>();
+        const failure = new Error('unavailable');
+        api.switches.push(response.promise);
+
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+        persistence.clearFailure = failure;
+        const logout = logoutSession(state, context);
+
+        response.resolve({ kind: 'unconfirmed', error: new NetworkError('offline') });
+
+        await expect(logout).rejects.toBe(failure);
+        await expect(switching).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(persistence.snapshot).toStrictEqual({ revision: 1, session: persisted('a') });
+        expect(api.logoutCalls).toStrictEqual([tokens('a', { refreshToken: null })]);
+    });
+
+    it.each([
+        ['a switched session', switched('c'), [tokens('c'), tokens('b')]],
+        ['an unconfirmed switch', { kind: 'unconfirmed', error: new NetworkError('offline') }, [tokens('b')]],
+    ] as const)(
+        'leaves alone a sign-out of another session the state adopted during a request answered with %s',
+        async (_label, result, logouts) => {
+            const { state, api, persistence, context } = await signedIn(tokens('a'));
+            const response = deferred<SwitchResult>();
+            api.switches.push(response.promise);
+
+            const switching = switchSession(state, context, NORTH);
+
+            await flush();
+            const first = logoutSession(state, context);
+
+            await flush();
+            persistence.snapshot = { revision: 3, session: persisted('b', OTHER) };
+            await hydrateSession(state, context);
+            const second = logoutSession(state, context);
+
+            await flush();
+            response.resolve(result);
+            await Promise.all([first, second]);
+
+            await expect(switching).resolves.toStrictEqual({ kind: 'superseded' });
+            expect(persistence.snapshot).toStrictEqual({ revision: 4, session: null });
+            expect(api.logoutCalls).toStrictEqual(logouts);
+        },
+    );
+
+    it('is superseded by a sign-out while the switched session fails to persist, signing it out', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const gate = deferred<undefined>();
+        api.switches.push(switched('b'));
+        persistence.saveGate = gate.promise;
+        persistence.saveFailure = new Error('quota');
+
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+        const logout = logoutSession(state, context);
+
+        gate.resolve(undefined);
+        await logout;
+
+        await expect(switching).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(state).toStrictEqual(createInitialSessionState());
+        expect(persistence.operations).toStrictEqual(['load', 'save@1:access-b', 'clear@1']);
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: null });
+        expect(api.logoutCalls).toStrictEqual([tokens('b')]);
+    });
+
+    it.each([
+        ['the switched session persists', switched('b'), ['load', 'save@1:access-b', 'clear@2'], [tokens('b')]],
+        [
+            'a pending session is cleared',
+            { kind: 'interactionRequired', pending: PENDING },
+            ['load', 'clear@1', 'clear@2', 'load'],
+            [tokens('a')],
+        ],
+    ] as const)(
+        'is superseded by a sign-out landing once %s, before the state takes the answer',
+        async (_label, result, operations, logouts) => {
+            const api = new FakeSessionApi();
+            const persistence = new FakePersistence();
+            const state = createInitialSessionState();
+            let logout: Promise<void> = Promise.resolve();
+            const context = contextOver(
+                api,
+                interruptedAfter(persistence, () => {
+                    logout = logoutSession(state, context);
+                }),
+            );
+            persistence.snapshot = { revision: 1, session: persisted('a') };
+            await hydrateSession(state, context);
+            persistence.operations.length = 0;
+            api.switches.push(result);
+
+            await expect(switchSession(state, context, NORTH)).resolves.toStrictEqual({ kind: 'superseded' });
+            await logout;
+
+            expect(state).toStrictEqual(createInitialSessionState());
+            expect(persistence.operations).toStrictEqual(operations);
+            expect(api.logoutCalls).toStrictEqual(logouts);
+        },
+    );
+
+    it('is superseded by a sign-out while the switched session persists, the clear starting at the version it wrote', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const gate = deferred<undefined>();
+        api.switches.push(switched('b'));
+        persistence.saveGate = gate.promise;
+
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+        const logout = logoutSession(state, context);
+
+        gate.resolve(undefined);
+        await logout;
+
+        await expect(switching).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(state).toStrictEqual(createInitialSessionState());
+        expect(persistence.operations).toStrictEqual(['load', 'save@1:access-b', 'clear@2']);
+        expect(persistence.snapshot).toStrictEqual({ revision: 3, session: null });
+        expect(api.logoutCalls).toStrictEqual([tokens('b')]);
+    });
+
+    it.each([
+        ['a switched session', switched('b'), 'saveGate', [tokens('b')]],
+        ['a pending session', { kind: 'interactionRequired', pending: PENDING }, 'clearGate', []],
+    ] as const)(
+        'keeps another context from presenting the spent token until a clear that overtook settling %s lands',
+        async (_label, result, gateField, logouts) => {
+            const { state, other, api, persistence, context } = await twoSignedIn(tokens('a'));
+            const settling = deferred<undefined>();
+            const clearing = deferred<undefined>();
+            api.switches.push(result);
+            persistence[gateField] = settling.promise;
+
+            const switching = switchSession(state, context, NORTH);
+
+            await flush();
+            persistence.clearGate = clearing.promise;
+            const clear = clearSession(state, context);
+            const next = refreshSession(other, context);
+
+            settling.resolve(undefined);
+
+            await expect(settles(switching)).resolves.toBe(false);
+            expect(api.logoutCalls).toStrictEqual([]);
+
+            clearing.resolve(undefined);
+            await clear;
+
+            await expect(switching).resolves.toStrictEqual({ kind: 'superseded' });
+            await expect(next).resolves.toStrictEqual({ kind: 'superseded' });
+            expect(api.refreshCalls).toStrictEqual([]);
+            expect(api.logoutCalls).toStrictEqual(logouts);
+            expect(other).toStrictEqual(createInitialSessionState());
+            expect(persistence.snapshot).toStrictEqual({ revision: 3, session: null });
+        },
+    );
+
+    it('settles once a clear that overtook its request has failed, signing the switched session out', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const response = deferred<SwitchResult>();
+        const gate = deferred<undefined>();
+        const failure = new Error('unavailable');
+        api.switches.push(response.promise);
+
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+        persistence.clearGate = gate.promise;
+        persistence.clearFailure = failure;
+        const clear = clearSession(state, context).catch((error: unknown) => error);
+
+        response.resolve(switched('b'));
+
+        await expect(settles(switching)).resolves.toBe(false);
+
+        gate.resolve(undefined);
+
+        await expect(switching).resolves.toStrictEqual({ kind: 'superseded' });
+        await expect(clear).resolves.toBe(failure);
+        expect(api.logoutCalls).toStrictEqual([tokens('b')]);
+        expect(persistence.snapshot).toStrictEqual({ revision: 1, session: persisted('a') });
+    });
+
+    it('signs a switched session it discards out in cookie transport too, settling when that fails', async () => {
+        const { state, api, context } = await signedIn(tokens('a', { refreshToken: null }));
+        const response = deferred<SwitchResult>();
+        api.switches.push(response.promise);
+        api.logouts.push(new Error('offline'));
+
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+        const clear = clearSession(state, context);
+
+        response.resolve(switched('b', { refreshToken: null }));
+        await clear;
+
+        await expect(switching).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(api.logoutCalls).toStrictEqual([tokens('b', { refreshToken: null })]);
+    });
+
+    it('is superseded by another context clearing during the request, signing the switched session out', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const response = deferred<SwitchResult>();
+        api.switches.push(response.promise);
+
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+        persistence.write(null);
+        response.resolve(switched('b'));
+
+        await expect(switching).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(state).toStrictEqual(createInitialSessionState());
+        expect(persistence.operations).toStrictEqual(['load', 'save@1:access-b']);
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: null });
+        expect(api.logoutCalls).toStrictEqual([tokens('b')]);
+    });
+
+    it('persists over a rotation a hydration adopted during the request', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const response = deferred<SwitchResult>();
+        api.switches.push(response.promise);
+        api.users.push(BOB);
+
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+        persistence.write(tokens('x'), HELD);
+        await hydrateSession(state, context);
+        response.resolve(switched('b'));
+
+        await expect(switching).resolves.toStrictEqual({ kind: 'switched' });
+        expect(persistence.operations).toStrictEqual(['load', 'load', 'save@2:access-b']);
+        expect(state).toStrictEqual({ ...tokens('b'), user: BOB });
+    });
+
+    it.each([
+        ['a sign-out', logoutSession, [tokens('b')]],
+        ['a clear', clearSession, []],
+    ])('is superseded by %s while the user loads, leaving the switched session to it', async (_label, end, logouts) => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const user = deferred<SessionUser>();
+        api.switches.push(switched('b'));
+        api.users.push(user.promise);
+
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+        await end(state, context);
+        user.resolve(BOB);
+
+        await expect(switching).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(state).toStrictEqual(createInitialSessionState());
+        expect(persistence.snapshot).toStrictEqual({ revision: 3, session: null });
+        expect(api.logoutCalls).toStrictEqual(logouts);
+    });
+
+    it.each([
+        ['loads', BOB],
+        ['fails to load', new NetworkError('offline')],
+    ])('is superseded by another session adopted while the user %s', async (_label, loaded) => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const user = deferred<SessionUser>();
+        api.switches.push(switched('b'));
+        api.users.push(user.promise);
+
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+        persistence.write(tokens('x'));
+        await hydrateSession(state, context);
+
+        if (loaded instanceof Error) {
+            user.reject(loaded);
+        } else {
+            user.resolve(loaded);
+        }
+
+        await expect(switching).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(state).toStrictEqual({ ...tokens('x'), user: null });
+    });
+
+    it('supersedes a hydration requested before it installs the switched session', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const gate = deferred<undefined>();
+        api.switches.push(switched('b'));
+        api.users.push(BOB);
+        persistence.saveAnswerGate = gate.promise;
+
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+        persistence.write(tokens('x'));
+        const hydrate = hydrateSession(state, context);
+
+        gate.resolve(undefined);
+        await hydrate;
+
+        await expect(switching).resolves.toStrictEqual({ kind: 'switched' });
+        expect(state).toStrictEqual({ ...tokens('b'), user: BOB });
+        expect(persistence.operations).toStrictEqual(['load', 'save@1:access-b']);
+    });
+
+    it.each<[string, (fixture: SharedFixture) => Promise<Record<'kind', string>>]>([
+        ['a refresh in this context', ({ state, context }) => refreshSession(state, context)],
+        ['a refresh in another context', ({ other, context }) => refreshSession(other, context)],
+        [
+            'an access-token replacement in this context',
+            ({ state, context }) => replaceAccessToken(state, context, stepUp(state)),
+        ],
+        ['a switch in this context', ({ state, context }) => switchSession(state, context, SOUTH)],
+        ['a switch in another context', ({ other, context }) => switchSession(other, context, SOUTH)],
+    ])('supersedes %s captured against the earlier session, which sends nothing', async (_label, queue) => {
+        const built = await twoSignedIn(tokens('a'));
+        const { state, other, api, persistence, context } = built;
+        const response = deferred<SwitchResult>();
+        api.switches.push(response.promise);
+        api.users.push(BOB);
+
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+        const queued = queue(built);
+
+        response.resolve(switched('b'));
+
+        await expect(switching).resolves.toStrictEqual({ kind: 'switched' });
+        await expect(queued).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(api.calls).toStrictEqual(['switch', 'currentUser']);
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: persisted('b', 'lineage-1') });
+        expect(state).toStrictEqual({ ...tokens('b'), user: BOB });
+
+        await hydrateSession(other, context);
+
+        expect(other).toStrictEqual({ ...tokens('b'), user: null });
+    });
+
+    it('lets a refresh and a switch called once it installed belong to the switched session', async () => {
+        const { state, api, context } = await signedIn(tokens('a'));
+        api.switches.push(switched('b'), switched('d'));
+        api.refreshes.push({ kind: 'refreshed', tokens: tokens('c') });
+        api.users.push(BOB, ALICE);
+
+        await switchSession(state, context, NORTH);
+        const identity = sessionIdentity(state);
+
+        await expect(refreshSession(state, context)).resolves.toStrictEqual({ kind: 'refreshed' });
+        expect(sessionIdentity(state)).toBe(identity);
+        await expect(switchSession(state, context, SOUTH)).resolves.toStrictEqual({ kind: 'switched' });
+        expect(api.refreshCalls).toStrictEqual(['refresh-b']);
+        expect(api.switchCalls).toStrictEqual([
+            { input: NORTH, refreshToken: 'refresh-a' },
+            { input: SOUTH, refreshToken: 'refresh-c' },
+        ]);
+        expect(state).toStrictEqual({ ...tokens('d'), user: ALICE });
+    });
+
+    it('lets a sign-in started during the switch present the switched refresh token, superseding the switch', async () => {
+        const { state, api, context } = await signedIn(tokens('a'));
+        const response = deferred<SwitchResult>();
+        const user = deferred<SessionUser>();
+        api.switches.push(response.promise);
+        api.logins.push({ kind: 'authenticated', tokens: tokens('c') });
+        api.users.push(user.promise, ALICE);
+
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+        const login = loginWithCredentials(state, context, CREDENTIALS);
+
+        response.resolve(switched('b'));
+
+        await expect(login).resolves.toStrictEqual({ kind: 'authenticated' });
+
+        user.resolve(BOB);
+
+        await expect(switching).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(api.loginCalls[0]?.refreshToken).toBe('refresh-b');
+        expect(state).toStrictEqual({ ...tokens('c'), user: ALICE });
+    });
+
+    it('keeps the switched session when a sign-in started during the switch fails', async () => {
+        const { state, api, context } = await signedIn(tokens('a'));
+        const response = deferred<SwitchResult>();
+        api.switches.push(response.promise);
+        api.logins.push(new HttpError(422, 'The credentials are incorrect.'));
+        api.users.push(BOB);
+
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+        const login = loginWithCredentials(state, context, CREDENTIALS).catch((error: unknown) => error);
+
+        response.resolve(switched('b'));
+
+        await expect(switching).resolves.toStrictEqual({ kind: 'switched' });
+        await expect(login).resolves.toBeInstanceOf(HttpError);
+        expect(state).toStrictEqual({ ...tokens('b'), user: BOB });
+    });
+});
+
 describe('replaceAccessToken', () => {
     it('persists the new access token and expiry with the held refresh token, keeping the user and identity', async () => {
         const { state, api, persistence, context } = await signedIn(tokens('a'));
@@ -3976,6 +5308,18 @@ describe('sessionIdentity', () => {
         expect(sessionIdentity(state)).not.toBe(identity);
     });
 
+    it('changes with every switch', async () => {
+        const { state, api, context } = await signedIn(tokens('a'));
+        const identity = sessionIdentity(state);
+        api.switches.push(switched('b'));
+        api.users.push(BOB);
+
+        await switchSession(state, context, NORTH);
+
+        expect(sessionIdentity(state)).not.toBeNull();
+        expect(sessionIdentity(state)).not.toBe(identity);
+    });
+
     it.each([
         ['changes when another sign-in is adopted', OTHER, false],
         ['stays the same when a rotation is adopted', HELD, true],
@@ -4025,6 +5369,8 @@ describe('type contract', () => {
             rehydrateSessionUser(state, context),
             // @ts-expect-error the context's users lack the state's role
             replaceAccessToken(state, context, stepUp(fixture().state)),
+            // @ts-expect-error the context's users lack the state's role
+            switchSession(state, context, NORTH),
         ];
 
         expect(transitions).toBeTypeOf('function');
@@ -4230,6 +5576,94 @@ describe('type contract', () => {
         >().toExtend<SessionCoreContext>();
         expectTypeOf<SessionApi>().not.toExtend<
             SessionApi<SessionUser, PasswordCredentials, PendingAuthentication, RecoveryDetails>
+        >();
+        expect(transitions).toBeTypeOf('function');
+    });
+
+    it('infers the switch input from the gateway, refusing another', () => {
+        const state = createInitialSessionState();
+        const { context } = fixture();
+
+        /** Never run: only type-checked. */
+        const switches = (): unknown => [
+            switchSession(state, context, NORTH),
+            // @ts-expect-error the gateway switches to a workspace
+            switchSession(state, context, { account: 'north' }),
+            switchSession<SessionUser, PasswordCredentials, PendingAuthentication, unknown, string>(
+                state,
+                // @ts-expect-error the gateway does not switch to a string
+                context,
+                'north',
+            ),
+        ];
+
+        /** Never run: only type-checked. */
+        const switching = () => switchSession(state, context, NORTH);
+
+        expectTypeOf(switching).returns.resolves.toEqualTypeOf<SwitchOutcome>();
+        expect(switches).toBeTypeOf('function');
+    });
+
+    it('cannot switch through a context or gateway that stops before the input type', () => {
+        const state = createInitialSessionState();
+        const { context } = fixture();
+        const plain: SessionCoreContext = context;
+
+        /** Never run: only type-checked. */
+        const switches = (): unknown => [
+            // @ts-expect-error a context without an input type switches to nothing
+            switchSession(state, plain, NORTH),
+        ];
+
+        expectTypeOf<Parameters<NonNullable<SessionApi['switch']>>[0]>().toBeNever();
+        expect(switches).toBeTypeOf('function');
+    });
+
+    it("hands back a detailed gateway's pending session from a switch without a cast", () => {
+        const state = createInitialSessionState();
+        const context = contextOver(new FakeSessionApi<PasswordCredentials, ChallengePending>(), new FakePersistence());
+
+        /** Never run: only type-checked. */
+        const switching = () => switchSession(state, context, NORTH);
+
+        expectTypeOf(switching).returns.resolves.toEqualTypeOf<SwitchOutcome<ChallengePending>>();
+        expectTypeOf(switching)
+            .returns.resolves.extract<Record<'kind', 'interactionRequired'>>()
+            .toHaveProperty('pending')
+            .toEqualTypeOf<ChallengePending>();
+    });
+
+    it('accepts a gateway without a switch, and a switching context wherever the base is expected', () => {
+        const state = createInitialSessionState();
+        const { context } = fixture();
+        const api: SessionApi = {
+            login: () => Promise.resolve({ kind: 'authenticated', tokens: tokens('a') }),
+            refresh: () => Promise.resolve({ kind: 'rejected', error: null }),
+            logout: () => Promise.resolve(),
+            currentUser: () => Promise.resolve(ALICE),
+        };
+        const base: SessionCoreContext = { ...context, api };
+
+        /** Never run: only type-checked. */
+        const transitions = (): unknown => [
+            hydrateSession(state, context),
+            loginWithCredentials(state, context, CREDENTIALS),
+            refreshSession(state, context),
+            replaceAccessToken(state, context, stepUp(state)),
+            logoutSession(state, context),
+            clearSession(state, context),
+            rehydrateSessionUser(state, context),
+            refreshSession(state, base),
+        ];
+
+        expectTypeOf<
+            SessionApi<SessionUser, PasswordCredentials, PendingAuthentication, unknown, Workspace>
+        >().toExtend<SessionApi>();
+        expectTypeOf<
+            SessionCoreContext<SessionUser, PasswordCredentials, PendingAuthentication, unknown, Workspace>
+        >().toExtend<SessionCoreContext>();
+        expectTypeOf<SessionApi>().toExtend<
+            SessionApi<SessionUser, PasswordCredentials, PendingAuthentication, unknown, Workspace>
         >();
         expect(transitions).toBeTypeOf('function');
     });

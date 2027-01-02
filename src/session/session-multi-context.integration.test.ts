@@ -23,14 +23,20 @@ import {
     refreshSession,
     rehydrateSessionUser,
     sessionIdentity,
+    switchSession,
 } from './session-core';
 import type { SessionLock } from './session-lock';
+import type { PendingAuthentication } from './session-outcomes';
 import type { SessionState } from './session-state';
-import type { FakeAuthOperation, FakeAuthServerOptions } from './test-support/fake-auth-server';
+import type { SessionUser } from './session-user';
+import type { FakeAuthOperation, FakeAuthServerOptions, FakeRevocationReason } from './test-support/fake-auth-server';
 import { FakeAuthServer } from './test-support/fake-auth-server';
 
 const ALICE: PasswordCredentials = { email: 'alice@example.com', password: 'secret' };
 const BOB: PasswordCredentials = { email: 'bob@example.com', password: 'secret' };
+
+/** A context that switches to the destination the fake names. */
+type SwitchingContext = SessionCoreContext<SessionUser, PasswordCredentials, PendingAuthentication, unknown, string>;
 
 /**
  * A storage whose next reads or writes can be made to fail.
@@ -101,7 +107,7 @@ interface Tab {
     readonly state: SessionState;
 
     /** The context the transitions run with. */
-    readonly context: SessionCoreContext;
+    readonly context: SwitchingContext;
 
     /**
      * Hold the context's next request of the given kind until released.
@@ -537,6 +543,258 @@ describe('contexts sharing a persisted session', () => {
         });
         expect(a.state).toStrictEqual(createInitialSessionState());
         expect(JSON.parse(built.storage.get('auth.session') ?? 'null')).toMatchObject({ session: null });
+    });
+
+    describe('when one switches to another account', () => {
+        it.each([
+            ['body', {}],
+            ['cookie', { transport: 'cookie' as const }],
+        ])('move every context to it, each loading its user again, in %s transport', async (_label, options) => {
+            const built = world(options);
+            const [a, b] = await twoSignedIn(built);
+            const identity = sessionIdentity(b.state);
+
+            await expect(switchSession(a.state, a.context, 'north')).resolves.toStrictEqual({ kind: 'switched' });
+            expect(a.state.user?.id).toBe('north');
+
+            await hydrateSession(b.state, b.context);
+
+            expect(b.state).toStrictEqual({ ...a.state, user: null });
+            expect(sessionIdentity(b.state)).not.toBe(identity);
+
+            await rehydrateSessionUser(b.state, b.context);
+
+            expect(b.state.user?.id).toBe('north');
+            await expect(refreshSession(b.state, b.context)).resolves.toStrictEqual({ kind: 'refreshed' });
+            expect(built.server.sessions().map(session => session.revoked)).toStrictEqual([null]);
+            expect(served(built.server, 'switch')).toBe(1);
+        });
+
+        it('let another context switch on only once it holds the switched session, every user its token principal', async () => {
+            const built = world();
+            const [a, b] = await twoSignedIn(built);
+
+            await expect(switchSession(a.state, a.context, 'north')).resolves.toStrictEqual({ kind: 'switched' });
+            await expect(switchSession(b.state, b.context, 'south')).resolves.toStrictEqual({ kind: 'superseded' });
+            expect(served(built.server, 'switch')).toBe(1);
+
+            await expect(switchSession(b.state, b.context, 'south')).resolves.toStrictEqual({ kind: 'switched' });
+            await hydrateSession(a.state, a.context);
+            await rehydrateSessionUser(a.state, a.context);
+
+            expect(served(built.server, 'switch')).toBe(2);
+            expect(built.server.sessions().map(session => session.revoked)).toStrictEqual([null]);
+
+            for (const { state } of [a, b]) {
+                expect(state.user?.id).toBe('south');
+                expect(built.server.principalOf(state.accessToken)).toBe('south');
+            }
+        });
+
+        it('supersede a refresh another context queued behind the switch, which sends nothing', async () => {
+            const built = world();
+            const [a, b] = await twoSignedIn(built);
+            const release = a.hold('switch');
+
+            const switching = switchSession(a.state, a.context, 'north');
+
+            await flush();
+            const refresh = refreshSession(b.state, b.context);
+
+            release();
+
+            await expect(switching).resolves.toStrictEqual({ kind: 'switched' });
+            await expect(refresh).resolves.toStrictEqual({ kind: 'superseded' });
+            expect(served(built.server, 'refresh')).toBe(0);
+
+            await rehydrateSessionUser(b.state, b.context);
+
+            expect(b.state.user?.id).toBe('north');
+        });
+
+        it.each([
+            ['body', {}],
+            ['cookie', { transport: 'cookie' as const }],
+        ])(
+            'clear every context without a sign-out when the destination needs a further step, in %s transport',
+            async (_label, options) => {
+                const built = world({ ...options, destinations: { south: 'pending' } });
+                const [a, b] = await twoSignedIn(built);
+
+                await expect(switchSession(a.state, a.context, 'south')).resolves.toStrictEqual({
+                    kind: 'interactionRequired',
+                    pending: { credential: 'pending-s1', requires: ['mfa'] },
+                });
+                await expect(refreshSession(b.state, b.context)).resolves.toStrictEqual({ kind: 'superseded' });
+
+                for (const { state } of [a, b]) {
+                    expect(state).toStrictEqual(createInitialSessionState());
+                }
+
+                expect(served(built.server, 'logout')).toBe(0);
+                expect(served(built.server, 'refresh')).toBe(0);
+                expect(built.server.session('s1')?.revoked).toBe('pending');
+            },
+        );
+
+        it("clear every context when the answer is lost, so none holds the destination's tokens under the earlier user", async () => {
+            const built = world({ destinations: { south: 'lost' } });
+            const [a, b] = await twoSignedIn(built);
+            const spent = b.state.refreshToken;
+
+            await expect(switchSession(a.state, a.context, 'south')).resolves.toStrictEqual({
+                kind: 'unconfirmed',
+                error: new HttpError(502, 'Bad Gateway.'),
+            });
+            await expect(refreshSession(b.state, b.context)).resolves.toStrictEqual({ kind: 'superseded' });
+
+            for (const { state } of [a, b]) {
+                expect(state).toStrictEqual(createInitialSessionState());
+            }
+
+            expect(served(built.server, 'logout')).toBe(0);
+            expect(served(built.server, 'refresh')).toBe(0);
+
+            const retried = await built.server.api({ accessToken: () => null }).refresh(spent);
+
+            expect(retried.kind === 'refreshed' && built.server.principalOf(retried.tokens.accessToken)).toBe('south');
+        });
+
+        it('clear every context when the answer is lost in cookie transport, signing out the cookie it set', async () => {
+            const built = world({ transport: 'cookie', destinations: { south: 'lost' } });
+            const [a, b] = await twoSignedIn(built);
+
+            await expect(switchSession(a.state, a.context, 'south')).resolves.toStrictEqual({
+                kind: 'unconfirmed',
+                error: new HttpError(502, 'Bad Gateway.'),
+            });
+            await expect(refreshSession(b.state, b.context)).resolves.toStrictEqual({ kind: 'superseded' });
+
+            for (const { state } of [a, b]) {
+                expect(state).toStrictEqual(createInitialSessionState());
+            }
+
+            expect(served(built.server, 'logout')).toBe(1);
+            expect(served(built.server, 'refresh')).toBe(0);
+            expect(built.server.session('s1')?.revoked).toBe('signed_out');
+            await expect(built.server.api({ accessToken: () => null }).refresh(null)).resolves.toMatchObject({
+                kind: 'rejected',
+                reason: 'missingCookie',
+            });
+        });
+
+        it.each([
+            ['live', 0],
+            ['expired', 61_000],
+        ])(
+            'keep another context off the destination when a lost cookie switch cannot clear the store, its bearer %s',
+            async (_label, wait) => {
+                const built = world({ transport: 'cookie', accessTtlMs: 60_000, destinations: { south: 'lost' } });
+                const [a, b] = await twoSignedIn(built);
+
+                built.advance(wait);
+                built.storage.failures = 1;
+
+                await expect(switchSession(a.state, a.context, 'south')).resolves.toStrictEqual({
+                    kind: 'failed',
+                    error: new Error('quota'),
+                });
+                await expect(refreshSession(b.state, b.context)).resolves.toMatchObject({
+                    kind: 'rejected',
+                    reason: 'missingCookie',
+                });
+
+                for (const { state } of [a, b]) {
+                    expect(state).toStrictEqual(createInitialSessionState());
+                }
+
+                expect(built.server.session('s1')?.revoked).toBe('signed_out');
+                expect(served(built.server, 'logout')).toBe(1);
+            },
+        );
+
+        it('keep every context and its user when the destination is refused', async () => {
+            const built = world({ destinations: { south: 'refused' } });
+            const [a, b] = await twoSignedIn(built);
+            const held = { ...a.state };
+
+            await expect(switchSession(a.state, a.context, 'south')).resolves.toMatchObject({
+                kind: 'destinationRefused',
+            });
+            await hydrateSession(b.state, b.context);
+
+            expect(a.state).toStrictEqual(held);
+            expect(b.state).toStrictEqual(held);
+            expect(a.state.user?.id).toBe(ALICE.email);
+        });
+
+        it.each<[string, Omit<FakeAuthServerOptions, 'now'>, string, 'a' | 'b', FakeRevocationReason | null, number]>([
+            ['its own switch the server answered', {}, 'north', 'a', 'signed_out', 1],
+            [
+                'its own switch the server answered, in cookie transport',
+                { transport: 'cookie' },
+                'north',
+                'a',
+                'signed_out',
+                1,
+            ],
+            ["another context's switch the server answered", {}, 'north', 'b', 'signed_out', 2],
+            ['its own switch whose answer was lost', {}, 'south', 'a', null, 1],
+            [
+                'its own switch whose answer was lost, in cookie transport',
+                { transport: 'cookie' },
+                'south',
+                'a',
+                'signed_out',
+                1,
+            ],
+        ])(
+            'never revoke the session for reuse when a sign-out with an expired bearer token overtakes %s',
+            async (_label, options, destination, who, revoked, logouts) => {
+                const built = world({ ...options, graceMs: 0, accessTtlMs: 60_000, destinations: { south: 'lost' } });
+                const [a, b] = await twoSignedIn(built);
+                const signer = who === 'a' ? a : b;
+                const release = a.hold('switch');
+
+                built.advance(60_000);
+                const switching = switchSession(a.state, a.context, destination);
+
+                await flush();
+                const logout = logoutSession(signer.state, signer.context);
+
+                await flush();
+                release();
+                await Promise.all([switching, logout]);
+
+                expect(built.server.sessions().map(session => session.revoked)).toStrictEqual([revoked]);
+                expect(served(built.server, 'logout')).toBe(logouts);
+                expect(JSON.parse(built.storage.get('auth.session') ?? 'null')).toMatchObject({ session: null });
+            },
+        );
+
+        it("still let another context's sign-out present the spent token when a switch's answer is lost, revoking the session for reuse once its bearer token has expired", async () => {
+            const built = world({ graceMs: 0, accessTtlMs: 60_000, destinations: { south: 'lost' } });
+            const [a, b] = await twoSignedIn(built);
+            const spent = b.state.refreshToken;
+            const release = a.hold('switch');
+
+            built.advance(60_000);
+            const switching = switchSession(a.state, a.context, 'south');
+
+            await flush();
+            const logout = logoutSession(b.state, b.context);
+
+            await flush();
+            release();
+            await Promise.all([switching, logout]);
+
+            expect(
+                built.server.requests
+                    .filter(request => request.operation === 'logout')
+                    .map(request => request.refreshToken),
+            ).toStrictEqual([spent]);
+            expect(built.server.sessions().map(session => session.revoked)).toStrictEqual(['rotation_reuse']);
+        });
     });
 
     it('lose the session when a rotation that could not be persisted is replayed after the grace window', async () => {
