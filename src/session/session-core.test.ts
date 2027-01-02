@@ -2634,6 +2634,82 @@ describe('refreshSession', () => {
         expect(persistence.snapshot).toStrictEqual({ revision: 2, session: null });
     });
 
+    it.each([
+        ['a return to pending', { kind: 'interactionRequired', pending: PENDING }],
+        ['a refusal', REJECTED],
+    ] as const)(
+        'keeps another context from presenting the token until a clear that overtook discarding it on %s lands',
+        async (_label, result) => {
+            const { state, other, api, persistence, context } = await twoSignedIn(tokens('a'));
+            const response = deferred<RefreshResult>();
+            const loadGate = deferred<undefined>();
+            const clearGate = deferred<undefined>();
+            api.refreshes.push(response.promise);
+
+            const refresh = refreshSession(state, context);
+
+            await flush();
+            persistence.loadGate = loadGate.promise;
+            const hydrate = hydrateSession(state, context);
+
+            response.resolve(result);
+            await flush();
+            persistence.clearGate = clearGate.promise;
+            const clear = clearSession(state, context);
+            const next = refreshSession(other, context);
+
+            loadGate.resolve(undefined);
+            await hydrate;
+
+            await expect(settles(refresh)).resolves.toBe(false);
+            expect(api.refreshCalls).toStrictEqual(['refresh-a']);
+
+            clearGate.resolve(undefined);
+            await clear;
+
+            await expect(refresh).resolves.toStrictEqual({ kind: 'superseded' });
+            await expect(next).resolves.toStrictEqual({ kind: 'superseded' });
+            expect(api.refreshCalls).toStrictEqual(['refresh-a']);
+            expect(other).toStrictEqual(createInitialSessionState());
+            expect(persistence.operations).toStrictEqual(['load', 'load', 'clear@1', 'load']);
+            expect(persistence.snapshot).toStrictEqual({ revision: 2, session: null });
+        },
+    );
+
+    it('keeps another context from presenting the token until a clear that overtook a failed discard on a return to pending lands', async () => {
+        const { state, other, api, persistence, context } = await twoSignedIn(tokens('a'));
+        const response = deferred<RefreshResult>();
+        const discardGate = deferred<undefined>();
+        const clearGate = deferred<undefined>();
+        api.refreshes.push(response.promise);
+
+        const refresh = refreshSession(state, context);
+
+        await flush();
+        persistence.clearGate = discardGate.promise;
+        persistence.clearFailure = new Error('unavailable');
+        response.resolve({ kind: 'interactionRequired', pending: PENDING });
+        await flush();
+        persistence.clearGate = clearGate.promise;
+        const clear = clearSession(state, context);
+        const next = refreshSession(other, context);
+
+        discardGate.resolve(undefined);
+
+        await expect(settles(refresh)).resolves.toBe(false);
+        expect(api.refreshCalls).toStrictEqual(['refresh-a']);
+
+        clearGate.resolve(undefined);
+        await clear;
+
+        await expect(refresh).resolves.toStrictEqual({ kind: 'superseded' });
+        await expect(next).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(api.refreshCalls).toStrictEqual(['refresh-a']);
+        expect(other).toStrictEqual(createInitialSessionState());
+        expect(persistence.operations).toStrictEqual(['load', 'clear@1', 'clear@1', 'load']);
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: null });
+    });
+
     it('settles only once a clear that overtook its request has failed to persist, leaving the spent pair stored', async () => {
         const { state, api, persistence, context } = await signedIn(tokens('a'));
         const response = deferred<RefreshResult>();
