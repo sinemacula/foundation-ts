@@ -10,7 +10,7 @@ import { describe, expect, expectTypeOf, it } from 'vitest';
 import { HttpError, NetworkError } from '../http/http-error';
 import { InProcessSessionLock } from './in-process-session-lock';
 import type { PasswordCredentials, SessionApi, SessionDevice } from './session-api';
-import type { AccessTokenReplacement, SessionCoreContext } from './session-core';
+import type { AccessTokenReplacement, LoginOptions, SessionCoreContext } from './session-core';
 import {
     clearSession,
     createInitialSessionState,
@@ -118,12 +118,18 @@ interface ChallengePending extends PendingAuthentication {
     readonly factors: readonly string[];
 }
 
+/** What a sign-in that set up a second factor returns with its tokens. */
+interface RecoveryDetails {
+    /** The recovery codes, shown only once. */
+    readonly recoveryCodes: readonly string[];
+}
+
 /**
  * An in-memory {@link SessionApi} fake that records every call and replays
  * queued outcomes in order.
  */
-class FakeSessionApi<C = PasswordCredentials, P extends PendingAuthentication = PendingAuthentication>
-    implements SessionApi<SessionUser, C, P>
+class FakeSessionApi<C = PasswordCredentials, P extends PendingAuthentication = PendingAuthentication, D = unknown>
+    implements SessionApi<SessionUser, C, P, D>
 {
     /** The calls made, by method name. */
     readonly calls: string[] = [];
@@ -138,7 +144,7 @@ class FakeSessionApi<C = PasswordCredentials, P extends PendingAuthentication = 
     readonly logoutCalls: SessionTokens[] = [];
 
     /** The queued login outcomes. */
-    readonly logins: Array<Queued<LoginResult<P>>> = [];
+    readonly logins: Array<Queued<LoginResult<P, D>>> = [];
 
     /** The queued refresh outcomes. */
     readonly refreshes: Array<Queued<RefreshResult<P>>> = [];
@@ -152,7 +158,7 @@ class FakeSessionApi<C = PasswordCredentials, P extends PendingAuthentication = 
     /**
      * Record a login.
      */
-    login(credentials: C, device: SessionDevice, refreshToken: string | null): Promise<LoginResult<P>> {
+    login(credentials: C, device: SessionDevice, refreshToken: string | null): Promise<LoginResult<P, D>> {
         this.calls.push('login');
         this.loginCalls.push({ credentials, device, refreshToken });
 
@@ -368,6 +374,7 @@ const MISSING_COOKIE = {
 } as const;
 const PENDING = { credential: 'pending', requires: ['mfa'] };
 const CHALLENGE: ChallengePending = { credential: 'challenge', requires: ['mfa'], factors: ['totp', 'sms'] };
+const RECOVERY: RecoveryDetails = { recoveryCodes: ['recovery-1', 'recovery-2'] };
 
 /**
  * Build a token set.
@@ -404,10 +411,10 @@ interface Fixture<C = PasswordCredentials> {
  * Build a context whose sign-ins take the lineages `lineage-1`, `lineage-2` and
  * so on.
  */
-function contextOver<C, P extends PendingAuthentication>(
-    api: SessionApi<SessionUser, C, P>,
+function contextOver<C, P extends PendingAuthentication, D>(
+    api: SessionApi<SessionUser, C, P, D>,
     persistence: SessionPersistence,
-): SessionCoreContext<SessionUser, C, P> {
+): SessionCoreContext<SessionUser, C, P, D> {
     let sequence = 0;
 
     return {
@@ -465,6 +472,43 @@ function tokensOf(state: SessionState): Record<string, unknown> {
         refreshToken: state.refreshToken,
         expiresAtEpochMs: state.expiresAtEpochMs,
     };
+}
+
+/**
+ * Build a completed sign-in that returns details with its tokens.
+ */
+function completed(suffix: string, overrides: Partial<SessionTokens> = {}, details: unknown = RECOVERY): LoginResult {
+    return { kind: 'authenticated', tokens: tokens(suffix, overrides), details };
+}
+
+/**
+ * Build sign-in options whose `onDetails` records each delivery.
+ */
+function recording(received: unknown[]): LoginOptions {
+    return {
+        onDetails: details => {
+            received.push(details);
+        },
+    };
+}
+
+/**
+ * Build sign-in options whose `onDetails` throws the given failure.
+ */
+function throwing(failure: Error): LoginOptions {
+    return {
+        onDetails: () => {
+            throw failure;
+        },
+    };
+}
+
+/**
+ * Build sign-in options whose `onDetails` returns the given promise, as an
+ * async callback does.
+ */
+function returning(promise: Promise<unknown>): LoginOptions {
+    return { onDetails: (() => promise) as (details: unknown) => void };
 }
 
 /**
@@ -1517,6 +1561,379 @@ describe('loginWithCredentials', () => {
 
         await expect(login).resolves.toStrictEqual({ kind: 'authenticated' });
         expect(state).toStrictEqual({ ...tokens('b'), user: ALICE });
+    });
+
+    it("hands the gateway's details to onDetails once, unchanged, before the session is installed", async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('old'));
+        const seen: unknown[] = [];
+        api.logins.push(completed('a'));
+        api.users.push(BOB);
+
+        const outcome = await loginWithCredentials(state, context, CREDENTIALS, {
+            onDetails: details => {
+                seen.push(details, { ...state }, [...persistence.operations], [...api.calls]);
+            },
+        });
+
+        expect(outcome).toStrictEqual({ kind: 'authenticated' });
+        expect(seen).toHaveLength(4);
+        expect(seen[0]).toBe(RECOVERY);
+        expect(seen.slice(1)).toStrictEqual([{ ...tokens('old'), user: ALICE }, [], ['login']]);
+        expect(state).toStrictEqual({ ...tokens('a'), user: BOB });
+    });
+
+    it('keeps the details out of the state, the store and the outcome', async () => {
+        const { state, api, persistence, context } = fixture();
+        api.logins.push(completed('a'));
+        api.users.push(ALICE);
+
+        const outcome = await loginWithCredentials(state, context, CREDENTIALS, recording([]));
+
+        expect(outcome).toStrictEqual({ kind: 'authenticated' });
+        expect(state).toStrictEqual({ ...tokens('a'), user: ALICE });
+        expect(persistence.snapshot).toStrictEqual({ revision: 1, session: persisted('a', 'lineage-1') });
+        expect(JSON.stringify([outcome, state, persistence.snapshot])).not.toContain('recovery');
+    });
+
+    it("reads a typed gateway's details without a cast", async () => {
+        const api = new FakeSessionApi<PasswordCredentials, PendingAuthentication, RecoveryDetails>();
+        const codes: string[] = [];
+        api.logins.push({ kind: 'authenticated', tokens: tokens('a'), details: RECOVERY });
+        api.users.push(ALICE);
+
+        await loginWithCredentials(createInitialSessionState(), contextOver(api, new FakePersistence()), CREDENTIALS, {
+            onDetails: details => {
+                codes.push(...details.recoveryCodes);
+            },
+        });
+
+        expect(codes).toStrictEqual(['recovery-1', 'recovery-2']);
+    });
+
+    it.each([
+        ['no options', undefined],
+        ['options without onDetails', {}],
+    ])('signs in from a detailed answer given %s as from one without details', async (_label, options) => {
+        const { state, api, persistence, context } = fixture();
+        api.logins.push(completed('a'));
+        api.users.push(ALICE);
+
+        await expect(loginWithCredentials(state, context, CREDENTIALS, options)).resolves.toStrictEqual({
+            kind: 'authenticated',
+        });
+
+        expect(api.calls).toStrictEqual(['login', 'currentUser']);
+        expect(persistence.snapshot).toStrictEqual({ revision: 1, session: persisted('a', 'lineage-1') });
+        expect(state).toStrictEqual({ ...tokens('a'), user: ALICE });
+    });
+
+    it.each([null, false, 0, ''])('hands over details that are %j', async details => {
+        const { state, api, context } = fixture();
+        const received: unknown[] = [];
+        api.logins.push(completed('a', {}, details));
+        api.users.push(ALICE);
+
+        await loginWithCredentials(state, context, CREDENTIALS, recording(received));
+
+        expect(received).toStrictEqual([details]);
+    });
+
+    it.each([
+        ['a pending answer', { kind: 'interactionRequired', pending: PENDING }],
+        ['an answer without details', { kind: 'authenticated', tokens: tokens('a') }],
+        ['an answer whose details are undefined', { kind: 'authenticated', tokens: tokens('a'), details: undefined }],
+        ['a failed request', new HttpError(422, 'Invalid')],
+    ] as const)('never calls onDetails for %s', async (_label, answer) => {
+        const { state, api, context } = fixture();
+        const received: unknown[] = [];
+        api.logins.push(answer);
+        api.users.push(ALICE);
+
+        await loginWithCredentials(state, context, CREDENTIALS, recording(received)).catch(() => undefined);
+
+        expect(api.calls[0]).toBe('login');
+        expect(received).toStrictEqual([]);
+    });
+
+    it('never calls onDetails when overtaken before it sends', async () => {
+        const { state, api, context } = fixture();
+        const received: unknown[] = [];
+        api.logins.push(completed('a'));
+
+        const login = loginWithCredentials(state, context, CREDENTIALS, recording(received));
+
+        await clearSession(state, context);
+
+        await expect(login).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(api.calls).toStrictEqual([]);
+        expect(received).toStrictEqual([]);
+    });
+
+    it('still hands the details over when the session cannot be persisted', async () => {
+        const { state, api, persistence, context } = fixture();
+        const failure = new Error('quota');
+        const received: unknown[] = [];
+        api.logins.push(completed('a'));
+        persistence.saveFailure = failure;
+
+        const error: unknown = await loginWithCredentials(state, context, CREDENTIALS, recording(received)).catch(
+            (caught: unknown) => caught,
+        );
+
+        expect(error).toBe(failure);
+        expect(error).not.toHaveProperty('cause');
+        expect(received).toStrictEqual([RECOVERY]);
+        expect(state).toStrictEqual(createInitialSessionState());
+        expect(api.logoutCalls).toStrictEqual([tokens('a')]);
+    });
+
+    it('still hands the details over when the user cannot be loaded', async () => {
+        const { state, api, persistence, context } = fixture();
+        const failure = new NetworkError('offline');
+        const received: unknown[] = [];
+        api.logins.push(completed('a'));
+        api.users.push(failure);
+
+        await expect(loginWithCredentials(state, context, CREDENTIALS, recording(received))).rejects.toBe(failure);
+
+        expect(received).toStrictEqual([RECOVERY]);
+        expect(state).toStrictEqual(createInitialSessionState());
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: null });
+    });
+
+    it.each([
+        ['body', {}, { ...tokens('old'), user: ALICE }],
+        ['cookie', { refreshToken: null }, createInitialSessionState()],
+    ])(
+        'still hands the details over when overtaken after the API answered, in %s transport',
+        async (_label, overrides, after) => {
+            const { state, api, context } = await signedIn(tokens('old', overrides));
+            const response = deferred<LoginResult>();
+            const received: unknown[] = [];
+            api.logins.push(response.promise, new HttpError(422, 'Invalid'));
+
+            const first = loginWithCredentials(state, context, CREDENTIALS, recording(received));
+
+            await flush();
+            const second = loginWithCredentials(state, context, CREDENTIALS);
+
+            response.resolve(completed('a', overrides));
+
+            await expect(first).resolves.toStrictEqual({ kind: 'superseded' });
+            await expect(second).rejects.toThrow('Invalid');
+            expect(received).toStrictEqual([RECOVERY]);
+            expect(api.logoutCalls).toStrictEqual([tokens('a', overrides)]);
+            expect(state).toStrictEqual(after);
+        },
+    );
+
+    it.each([
+        ['persists', 'save'],
+        ['loads its user', 'user'],
+    ] as const)('still hands the details over when signed out while the session %s', async (_label, gated) => {
+        const { state, api, persistence, context } = fixture();
+        const gate = deferred<undefined>();
+        const received: unknown[] = [];
+        api.logins.push(completed('a'));
+        api.users.push(gated === 'user' ? gate.promise.then(() => ALICE) : ALICE);
+        persistence.saveGate = gated === 'save' ? gate.promise : null;
+
+        const login = loginWithCredentials(state, context, CREDENTIALS, recording(received));
+
+        await flush();
+        const logout = logoutSession(state, context);
+
+        gate.resolve(undefined);
+        await logout;
+
+        await expect(login).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(received).toStrictEqual([RECOVERY]);
+        expect(state).toStrictEqual(createInitialSessionState());
+    });
+
+    it('hands each of two overlapping sign-ins only its own details', async () => {
+        const { state, api, context } = fixture();
+        const earlier = deferred<LoginResult>();
+        const later = { recoveryCodes: ['later-1'] };
+        const first: unknown[] = [];
+        const second: unknown[] = [];
+        api.logins.push(earlier.promise, completed('b', {}, later));
+        api.users.push(BOB);
+
+        const overtaken = loginWithCredentials(state, context, CREDENTIALS, recording(first));
+
+        await flush();
+        const latest = loginWithCredentials(state, context, CREDENTIALS, recording(second));
+
+        earlier.resolve(completed('a'));
+
+        await expect(overtaken).resolves.toStrictEqual({ kind: 'superseded' });
+        await expect(latest).resolves.toStrictEqual({ kind: 'authenticated' });
+        expect(first).toStrictEqual([RECOVERY]);
+        expect(second).toStrictEqual([later]);
+    });
+
+    it.each([
+        ['body', {}, { ...tokens('old'), user: ALICE }, { revision: 1, session: persisted('old') }],
+        ['cookie', { refreshToken: null }, createInitialSessionState(), { revision: 2, session: null }],
+    ])(
+        'fails the sign-in with what onDetails throws, discarding the issued session, in %s transport',
+        async (_label, overrides, after, snapshot) => {
+            const { state, api, persistence, context } = await signedIn(tokens('old', overrides));
+            const failure = new Error('not shown');
+            api.logins.push(completed('a', overrides));
+            api.users.push(BOB);
+
+            await expect(loginWithCredentials(state, context, CREDENTIALS, throwing(failure))).rejects.toBe(failure);
+
+            expect(api.calls).toStrictEqual(['login', 'logout']);
+            expect(api.logoutCalls).toStrictEqual([tokens('a', overrides)]);
+            expect(persistence.operations).not.toContain('save@1:access-a');
+            expect(state).toStrictEqual(after);
+            expect(persistence.snapshot).toStrictEqual(snapshot);
+        },
+    );
+
+    it.each([
+        ['body', {}, ['refresh-old', 'refresh-old'], ['save@1:access-b']],
+        ['cookie', { refreshToken: null }, [null, null], ['clear@1', 'save@2:access-b']],
+    ])(
+        'fails an overtaken sign-in with what onDetails throws, in %s transport',
+        async (_label, overrides, presented, operations) => {
+            const { state, api, persistence, context } = await signedIn(tokens('old', overrides));
+            const response = deferred<LoginResult>();
+            const failure = new Error('not shown');
+            api.logins.push(response.promise, { kind: 'authenticated', tokens: tokens('b') });
+            api.users.push(BOB);
+
+            const first = loginWithCredentials(state, context, CREDENTIALS, throwing(failure));
+
+            await flush();
+            const second = loginWithCredentials(state, context, CREDENTIALS);
+
+            response.resolve(completed('a', overrides));
+
+            await expect(first).rejects.toBe(failure);
+            await expect(second).resolves.toStrictEqual({ kind: 'authenticated' });
+            expect(api.logoutCalls).toStrictEqual([tokens('a', overrides)]);
+            expect(api.loginCalls.map(call => call.refreshToken)).toStrictEqual(presented);
+            expect(persistence.operations).toStrictEqual(operations);
+            expect(state).toStrictEqual({ ...tokens('b'), user: BOB });
+        },
+    );
+
+    it.each([
+        ['rejects', (): Promise<void> => Promise.reject(new Error('offline'))],
+        [
+            'throws',
+            (): Promise<void> => {
+                throw new Error('offline');
+            },
+        ],
+    ])(
+        'rethrows what onDetails throws when signing the issued session out %s and the store cannot be cleared',
+        async (_label, logout) => {
+            const { state, api, persistence, context } = await signedIn(tokens('old', { refreshToken: null }));
+            const failure = new Error('not shown');
+            api.logins.push(completed('a', { refreshToken: null }), { kind: 'authenticated', tokens: tokens('b') });
+            api.users.push(BOB);
+            api.logout = logout;
+            persistence.clearFailure = new Error('unavailable');
+
+            await expect(loginWithCredentials(state, context, CREDENTIALS, throwing(failure))).rejects.toBe(failure);
+            expect(state).toStrictEqual(createInitialSessionState());
+            expect(persistence.operations).toStrictEqual(['clear@1']);
+
+            await expect(loginWithCredentials(state, context, CREDENTIALS)).resolves.toStrictEqual({
+                kind: 'authenticated',
+            });
+            expect(state).toStrictEqual({ ...tokens('b'), user: BOB });
+        },
+    );
+
+    it.each(
+        [
+            {
+                overtaker: 'a clear',
+                start: ({ state, context }: Fixture) => clearSession(state, context),
+                logouts: [tokens('a')],
+                after: createInitialSessionState(),
+                session: null,
+            },
+            {
+                overtaker: 'a sign-out',
+                start: ({ state, context }: Fixture) => logoutSession(state, context),
+                logouts: [tokens('a'), tokens('old')],
+                after: createInitialSessionState(),
+                session: null,
+            },
+            {
+                overtaker: 'another sign-in',
+                start: ({ state, context }: Fixture) => loginWithCredentials(state, context, CREDENTIALS),
+                logouts: [tokens('a')],
+                after: { ...tokens('b'), user: BOB },
+                session: persisted('b', 'lineage-2'),
+            },
+        ].flatMap(row => [
+            { ...row, ending: 'returns', throws: false },
+            { ...row, ending: 'throws', throws: true },
+        ]),
+    )(
+        'is overtaken by $overtaker its onDetails starts, when onDetails then $ending',
+        async ({ start, logouts, after, session, throws }) => {
+            const built = await signedIn(tokens('old'));
+            const { state, api, persistence, context } = built;
+            const failure = new Error('not shown');
+            let started: Promise<unknown> = Promise.resolve();
+            api.logins.push(completed('a'), { kind: 'authenticated', tokens: tokens('b') });
+            api.users.push(BOB);
+
+            const login = loginWithCredentials(state, context, CREDENTIALS, {
+                onDetails: () => {
+                    started = start(built);
+
+                    if (throws) {
+                        throw failure;
+                    }
+                },
+            });
+
+            const settled: unknown = await login.catch((caught: unknown) => ({ rethrown: caught === failure }));
+
+            await started;
+
+            expect(settled).toStrictEqual(throws ? { rethrown: true } : { kind: 'superseded' });
+            expect(api.logoutCalls).toStrictEqual(logouts);
+            expect(persistence.operations).not.toContain('save@1:access-a');
+            expect(state).toStrictEqual(after);
+            expect(persistence.snapshot).toStrictEqual({ revision: 2, session });
+        },
+    );
+
+    it('does not wait for a promise onDetails returns', async () => {
+        const { state, api, context } = fixture();
+        api.logins.push(completed('a'));
+        api.users.push(ALICE);
+
+        await expect(
+            loginWithCredentials(state, context, CREDENTIALS, returning(deferred<undefined>().promise)),
+        ).resolves.toStrictEqual({ kind: 'authenticated' });
+        expect(state).toStrictEqual({ ...tokens('a'), user: ALICE });
+    });
+
+    it('signs in when a promise onDetails returns rejects', async () => {
+        const { state, api, context } = fixture();
+        const failure = new Error('not shown');
+        const rejected = Promise.reject(failure);
+        const handled = expect(rejected).rejects.toBe(failure);
+        api.logins.push(completed('a'));
+        api.users.push(ALICE);
+
+        await expect(loginWithCredentials(state, context, CREDENTIALS, returning(rejected))).resolves.toStrictEqual({
+            kind: 'authenticated',
+        });
+        await handled;
+        expect(state).toStrictEqual({ ...tokens('a'), user: ALICE });
     });
 });
 
@@ -3096,5 +3513,102 @@ describe('type contract', () => {
     it('refuses pending details that do not extend the base pending session', () => {
         // @ts-expect-error a pending session carries its credential and what it still requires
         expectTypeOf<SessionApi<SessionUser, PasswordCredentials, Record<'factors', readonly string[]>>>().toBeObject();
+    });
+
+    it("infers a detailed gateway's completed sign-in details alongside its pending details", () => {
+        const state = createInitialSessionState();
+        const context = contextOver(
+            new FakeSessionApi<PasswordCredentials, ChallengePending, RecoveryDetails>(),
+            new FakePersistence(),
+        );
+
+        /** Never run: only type-checked. */
+        const login = () =>
+            loginWithCredentials(state, context, CREDENTIALS, {
+                onDetails: details => {
+                    expectTypeOf(details).toEqualTypeOf<RecoveryDetails>();
+                },
+            });
+
+        expectTypeOf(login).returns.resolves.toEqualTypeOf<LoginOutcome<ChallengePending>>();
+    });
+
+    it('infers the completed sign-in details of a gateway given no type', () => {
+        const api = {
+            login: () =>
+                Promise.resolve({
+                    kind: 'authenticated' as const,
+                    tokens: tokens('a'),
+                    details: { recoveryCodes: ['a'] },
+                }),
+            refresh: () => Promise.resolve({ kind: 'rejected' as const, error: null }),
+            logout: () => Promise.resolve(),
+            currentUser: () => Promise.resolve(ALICE),
+        };
+        const context = { ...fixture().context, api };
+
+        /** Never run: only type-checked. */
+        const login = () =>
+            loginWithCredentials(createInitialSessionState(), context, CREDENTIALS, {
+                onDetails: details => {
+                    expectTypeOf(details).toHaveProperty('recoveryCodes').toEqualTypeOf<string[]>();
+                },
+            });
+
+        expectTypeOf(login).returns.resolves.toEqualTypeOf<LoginOutcome>();
+    });
+
+    it('hands unknown details to a context given no details type, refusing a narrower callback', () => {
+        const state = createInitialSessionState();
+        const { context } = fixture();
+
+        /** Never run: only type-checked. */
+        const logins = (): unknown => [
+            loginWithCredentials(state, context, CREDENTIALS, {
+                onDetails: details => {
+                    expectTypeOf(details).toBeUnknown();
+                },
+            }),
+            loginWithCredentials(state, context, CREDENTIALS, {
+                // @ts-expect-error only the gateway sets the details type, here unknown
+                onDetails: (details: RecoveryDetails) => details,
+            }),
+        ];
+
+        expect(logins).toBeTypeOf('function');
+    });
+
+    it('accepts a gateway with completed sign-in details wherever the base is expected, never the reverse', () => {
+        const state = createInitialSessionState();
+        const context = contextOver(
+            new FakeSessionApi<PasswordCredentials, PendingAuthentication, RecoveryDetails>(),
+            new FakePersistence(),
+        );
+
+        /** Never run: only type-checked. */
+        const transitions = (): unknown => [
+            hydrateSession(state, context),
+            refreshSession(state, context),
+            replaceAccessToken(state, context, stepUp(state)),
+            logoutSession(state, context),
+            clearSession(state, context),
+            rehydrateSessionUser(state, context),
+            loginWithCredentials<SessionUser, PasswordCredentials, PendingAuthentication>(state, context, CREDENTIALS, {
+                onDetails: details => {
+                    expectTypeOf(details).toBeUnknown();
+                },
+            }),
+        ];
+
+        expectTypeOf<
+            SessionApi<SessionUser, PasswordCredentials, PendingAuthentication, RecoveryDetails>
+        >().toExtend<SessionApi>();
+        expectTypeOf<
+            SessionCoreContext<SessionUser, PasswordCredentials, PendingAuthentication, RecoveryDetails>
+        >().toExtend<SessionCoreContext>();
+        expectTypeOf<SessionApi>().not.toExtend<
+            SessionApi<SessionUser, PasswordCredentials, PendingAuthentication, RecoveryDetails>
+        >();
+        expect(transitions).toBeTypeOf('function');
     });
 });

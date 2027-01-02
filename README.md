@@ -390,8 +390,8 @@ A gateway that knows more about a pending sign-in than `credential` and `require
 account has, describes it in an interface extending `PendingAuthentication` and names that as the third type parameter
 of `SessionApi`. `loginWithCredentials` and `refreshSession` infer it from the context, so an `interactionRequired`
 outcome reads it without a cast; the core returns the gateway's pending object unchanged and never persists it. A
-context annotated, or a call given type arguments, with only the user and credential types falls back to the base shape,
-so give all three or none. The default gateway reads only `pending_credential` and `requires`.
+context annotated, or a call given type arguments, that stops before the pending type falls back to the base shape. The
+default gateway reads only `pending_credential` and `requires`.
 
 ```ts
 interface ChallengePending extends PendingAuthentication {
@@ -404,6 +404,31 @@ const outcome = await loginWithCredentials(state, { ...context, api }, credentia
 if (outcome.kind === 'interactionRequired') {
     showSecondFactor(outcome.pending.factors);
 }
+```
+
+### Completed sign-in details
+
+A gateway whose API returns more than tokens with a completed sign-in, such as recovery codes shown only once, returns
+it as the `authenticated` result's `details`, never inside `tokens`, and names its type as the fourth type parameter of
+`SessionApi`. `loginWithCredentials` hands it to that call's `onDetails` once, synchronously, as soon as the gateway
+answers and before the session is installed, so it arrives even when the sign-in then fails or is superseded; receiving
+it does not mean the sign-in succeeded. The core puts it in no state, persisted session, outcome or error of its own,
+and drops it when no `onDetails` is given. A synchronous throw from `onDetails` fails the sign-in, discarding the issued
+session, and propagates unchanged, so keep the details out of what it throws. A returned promise is neither awaited nor
+handled. A context or call that stops before the details type reads them as `unknown`. The default gateway returns none;
+an API that sends them implements `SessionApi`.
+
+```ts
+interface RecoveryDetails {
+    readonly recoveryCodes: readonly string[];
+}
+
+const api: SessionApi<SessionUser, PasswordCredentials, PendingAuthentication, RecoveryDetails> =
+    createAccountApi(http);
+
+await loginWithCredentials(state, { ...context, api }, credentials, {
+    onDetails: details => holdRecoveryCodes(details.recoveryCodes),
+});
 ```
 
 ### Refused refresh cookies

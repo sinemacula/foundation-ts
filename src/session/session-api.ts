@@ -40,6 +40,7 @@ export interface SessionApi<
     U extends SessionUser = SessionUser,
     C = PasswordCredentials,
     P extends PendingAuthentication = PendingAuthentication,
+    D = unknown,
 > {
     /**
      * Exchange credentials and a device fingerprint for a session.
@@ -48,10 +49,10 @@ export interface SessionApi<
      * or null; presenting it lets the server revoke that session as superseded,
      * best-effort, when it is the current token of the same identity and
      * principal
-     * @returns the issued tokens, or the pending session awaiting a further
-     * step
+     * @returns the issued tokens, with any details the API returned alongside,
+     * or the pending session awaiting a further step
      */
-    login(credentials: C, device: SessionDevice, refreshToken: string | null): Promise<LoginResult<P>>;
+    login(credentials: C, device: SessionDevice, refreshToken: string | null): Promise<LoginResult<P, D>>;
 
     /**
      * Exchange the refresh credential for a new session. Implementations return

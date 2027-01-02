@@ -1498,8 +1498,8 @@ export interface PasswordCredentials {
     readonly email: string;
     readonly password: string;
 }
-export interface SessionApi<U extends SessionUser = SessionUser, C = PasswordCredentials, P extends PendingAuthentication = PendingAuthentication> {
-    login(credentials: C, device: SessionDevice, refreshToken: string | null): Promise<LoginResult<P>>;
+export interface SessionApi<U extends SessionUser = SessionUser, C = PasswordCredentials, P extends PendingAuthentication = PendingAuthentication, D = unknown> {
+    login(credentials: C, device: SessionDevice, refreshToken: string | null): Promise<LoginResult<P, D>>;
     refresh(refreshToken: string | null): Promise<RefreshResult<P>>;
     logout(tokens: SessionTokens): Promise<void>;
     currentUser(): Promise<U>;
@@ -1517,12 +1517,15 @@ import type { AccessTokenReplacementOutcome, LoginOutcome, PendingAuthentication
 import type { SessionPersistence } from "./session-persistence.js";
 import type { SessionState } from "./session-state.js";
 import type { SessionUser } from "./session-user.js";
-export interface SessionCoreContext<U extends SessionUser = SessionUser, C = PasswordCredentials, P extends PendingAuthentication = PendingAuthentication> {
+export interface SessionCoreContext<U extends SessionUser = SessionUser, C = PasswordCredentials, P extends PendingAuthentication = PendingAuthentication, D = unknown> {
     readonly persistence: SessionPersistence;
-    readonly api: SessionApi<U, C, P>;
+    readonly api: SessionApi<U, C, P, D>;
     readonly device: () => SessionDevice;
     readonly createLineage: () => string;
     readonly exchangeLock?: SessionLock;
+}
+export interface LoginOptions<D = unknown> {
+    readonly onDetails?: (details: D) => void;
 }
 export interface AccessTokenReplacement {
     readonly session: object | null;
@@ -1531,7 +1534,7 @@ export interface AccessTokenReplacement {
 }
 export declare function createInitialSessionState<U extends SessionUser = SessionUser>(): SessionState<U>;
 export declare function hydrateSession<U extends SessionUser, C>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C>): Promise<void>;
-export declare function loginWithCredentials<U extends SessionUser, C, P extends PendingAuthentication = PendingAuthentication>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C, P>, credentials: C): Promise<LoginOutcome<P>>;
+export declare function loginWithCredentials<U extends SessionUser, C, P extends PendingAuthentication = PendingAuthentication, D = unknown>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C, P, D>, credentials: C, options?: LoginOptions<NoInfer<D>>): Promise<LoginOutcome<P>>;
 export declare function refreshSession<U extends SessionUser, C, P extends PendingAuthentication = PendingAuthentication>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C, P>): Promise<RefreshOutcome<P>>;
 export declare function replaceAccessToken<U extends SessionUser, C>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C>, replacement: AccessTokenReplacement): Promise<AccessTokenReplacementOutcome>;
 export declare function logoutSession<U extends SessionUser, C>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C>): Promise<void>;
@@ -1572,9 +1575,10 @@ export interface PendingAuthentication {
 }
 export type RefreshFailureKind = "rejected" | "retryable" | "failed";
 export type RefreshRejectionReason = "missingCookie";
-export type LoginResult<P extends PendingAuthentication = PendingAuthentication> = {
+export type LoginResult<P extends PendingAuthentication = PendingAuthentication, D = unknown> = {
     readonly kind: "authenticated";
     readonly tokens: SessionTokens;
+    readonly details?: D;
 } | {
     readonly kind: "interactionRequired";
     readonly pending: P;
