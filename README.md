@@ -265,12 +265,12 @@ results further apart than a probe cycle never count towards one window.
 
 ### Pending sign-in details
 
-A `SessionApi` that knows more about a pending sign-in than `credential` and `requires`, such as the second factors the
-account has, extends `PendingAuthentication` and names it as the gateway's third type parameter. `loginWithCredentials`
-and `refreshSession` infer it from the context, so an `interactionRequired` outcome reads it without a cast; the core
-returns the gateway's pending object unchanged and never persists it. A context annotated, or a call given type
-arguments, with only the user and credential types falls back to the base shape. The default gateway reads only
-`pending_credential` and `requires`.
+A gateway that knows more about a pending sign-in than `credential` and `requires`, such as the second factors the
+account has, describes it in an interface extending `PendingAuthentication` and names that as the third type parameter
+of `SessionApi`. `loginWithCredentials` and `refreshSession` infer it from the context, so an `interactionRequired`
+outcome reads it without a cast; the core returns the gateway's pending object unchanged and never persists it. A
+context annotated, or a call given type arguments, with only the user and credential types falls back to the base shape,
+so give all three or none. The default gateway reads only `pending_credential` and `requires`.
 
 ```ts
 interface ChallengePending extends PendingAuthentication {
