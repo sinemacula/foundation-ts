@@ -54,8 +54,9 @@ export interface SessionApi<
     login(credentials: C, device: SessionDevice, refreshToken: string | null): Promise<LoginResult<P>>;
 
     /**
-     * Exchange the refresh credential for a new session. Implementations
-     * classify failures into the result rather than throwing.
+     * Exchange the refresh credential for a new session. Implementations return
+     * classified failures rather than throwing, including a rejection reason
+     * when known.
      *
      * @param refreshToken - the refresh token from the current session, or null
      * when none is held (as when the refresh credential travels in a cookie)

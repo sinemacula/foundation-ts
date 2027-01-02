@@ -5,7 +5,7 @@
  * @copyright   2026 Sine Macula Limited
  */
 
-import { ApiErrorCode, CancelledError, HttpError, NetworkError } from '../http/http-error';
+import { CancelledError, HttpError, NetworkError } from '../http/http-error';
 import type { SessionTokens } from './session-tokens';
 
 /**
@@ -33,6 +33,14 @@ export interface PendingAuthentication {
  *   retrying is pointless
  */
 export type RefreshFailureKind = 'rejected' | 'retryable' | 'failed';
+
+/**
+ * Why a refresh was rejected, when known.
+ *
+ * - `missingCookie`: the request carried no refresh cookie; it may have been
+ *   blocked, expired or cleared
+ */
+export type RefreshRejectionReason = 'missingCookie';
 
 /**
  * A gateway's answer to a sign-in.
@@ -72,8 +80,18 @@ export type RefreshResult<P extends PendingAuthentication = PendingAuthenticatio
           readonly pending: P;
       }
     | {
+          /** The refresh credential was refused, or none was held. */
+          readonly kind: 'rejected';
+
+          /** The underlying failure. */
+          readonly error: unknown;
+
+          /** Why the refresh was rejected, when known. */
+          readonly reason?: RefreshRejectionReason;
+      }
+    | {
           /** How the failure is treated. */
-          readonly kind: RefreshFailureKind;
+          readonly kind: Exclude<RefreshFailureKind, 'rejected'>;
 
           /** The underlying failure. */
           readonly error: unknown;
@@ -104,7 +122,7 @@ export type LoginOutcome<P extends PendingAuthentication = PendingAuthentication
  *
  * - `refreshed`: the state still holds the session the refresh started on,
  *   rotated and persisted, or rotated by another context and adopted
- * - `rejected`: the session was cleared
+ * - `rejected`: the session was cleared, with the gateway's `reason` when known
  * - `retryable`: the tokens are kept
  * - `failed`: the tokens are kept when the refresh failed or a rotated pair
  *   could not be persisted (the next transition retries persisting it), and
@@ -128,8 +146,18 @@ export type RefreshOutcome<P extends PendingAuthentication = PendingAuthenticati
           readonly pending: P;
       }
     | {
+          /** The session was cleared. */
+          readonly kind: 'rejected';
+
+          /** The underlying failure. */
+          readonly error: unknown;
+
+          /** Why the refresh was rejected, when known. */
+          readonly reason?: RefreshRejectionReason;
+      }
+    | {
           /** How the failure was treated. */
-          readonly kind: RefreshFailureKind;
+          readonly kind: Exclude<RefreshFailureKind, 'rejected'>;
 
           /** The underlying failure. */
           readonly error: unknown;
@@ -164,15 +192,4 @@ export function classifyRefreshError(error: unknown): RefreshFailureKind {
     }
 
     return error.status === 408 || error.status === 429 || error.status >= 500 ? 'retryable' : 'failed';
-}
-
-/**
- * Whether a refresh was refused because the request carried no refresh cookie,
- * as when the browser blocks the API's cookie or it was cleared. The refusal is
- * still `rejected`; only the cookie transport produces it.
- *
- * @param error - the failure a rejected refresh carries
- */
-export function isRefreshCookieMissing(error: unknown): boolean {
-    return error instanceof HttpError && error.status === 401 && error.code === ApiErrorCode.RefreshCookieMissing;
 }

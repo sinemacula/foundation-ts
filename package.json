@@ -118,6 +118,10 @@
             "types": "./dist/feature-flags/test-support/feature-flags-contract.d.ts",
             "default": "./dist/feature-flags/test-support/feature-flags-contract.js"
         },
+        "./http/accept-language-interceptor": {
+            "types": "./dist/http/accept-language-interceptor.d.ts",
+            "default": "./dist/http/accept-language-interceptor.js"
+        },
         "./http/bearer-token-interceptor": {
             "types": "./dist/http/bearer-token-interceptor.d.ts",
             "default": "./dist/http/bearer-token-interceptor.js"
@@ -213,6 +217,10 @@
         "./query/resource-client": {
             "types": "./dist/query/resource-client.d.ts",
             "default": "./dist/query/resource-client.js"
+        },
+        "./query/resource-path": {
+            "types": "./dist/query/resource-path.d.ts",
+            "default": "./dist/query/resource-path.js"
         },
         "./realtime/exponential-backoff": {
             "types": "./dist/realtime/exponential-backoff.d.ts",

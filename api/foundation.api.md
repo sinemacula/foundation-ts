@@ -495,6 +495,18 @@ export declare function describeFeatureFlagsContract(harness: FeatureFlagsContra
 export {};
 ```
 
+## dist/http/accept-language-interceptor.d.ts
+
+Exported as `@sinemacula/foundation/http/accept-language-interceptor`.
+
+```ts
+import type { RequestInterceptor } from "./http-client.js";
+export interface LocaleProvider {
+    getLocale(): string | null;
+}
+export declare function createAcceptLanguageInterceptor(provider: LocaleProvider): RequestInterceptor;
+```
+
 ## dist/http/bearer-token-interceptor.d.ts
 
 Exported as `@sinemacula/foundation/http/bearer-token-interceptor`.
@@ -604,9 +616,15 @@ export declare const ApiErrorCode: {
     readonly PreconditionFailed: 10114;
     readonly PreconditionRequired: 10115;
     readonly UnsupportedMediaType: 10116;
+    readonly IdempotencyKeyRequired: 10117;
+    readonly InvalidIdempotencyKey: 10118;
+    readonly IdempotencyKeyInUse: 10119;
+    readonly IdempotencyKeyReused: 10120;
     readonly MaintenanceMode: 10200;
     readonly QueryTooExpensive: 10201;
-    readonly RefreshCookieMissing: 10202;
+    readonly ApiVersionRequired: 10202;
+    readonly UnsupportedApiVersion: 10203;
+    readonly RetiredApiVersion: 10204;
 };
 export type ApiErrorCode = (typeof ApiErrorCode)[keyof typeof ApiErrorCode];
 export declare class NetworkError extends Error {
@@ -943,6 +961,7 @@ export type ResourceMapper<Value> = (raw: RawRecord) => Value;
 export interface LengthAwarePaginationMeta {
     readonly mode: "length-aware";
     readonly total: number;
+    readonly totalCapped: boolean;
     readonly count: number;
     readonly hasMore: boolean;
 }
@@ -1082,6 +1101,14 @@ export declare class ResourceClient<Value> {
     updateWithoutContent(id: string, body: Readonly<Record<string, unknown>>, options?: HttpRequestOptions): Promise<void>;
     destroy(id: string, options?: HttpRequestOptions): Promise<void>;
 }
+```
+
+## dist/query/resource-path.d.ts
+
+Exported as `@sinemacula/foundation/query/resource-path`.
+
+```ts
+export declare function resourcePath(path: string, id: string): string;
 ```
 
 ## dist/realtime/exponential-backoff.d.ts
@@ -1330,6 +1357,7 @@ export interface DefaultSessionApiOptions<C = PasswordCredentials> {
     readonly paths?: SessionPaths;
     readonly loginBody?: (credentials: C, device: SessionDevice, refreshToken: string | null) => unknown;
     readonly now?: () => number;
+    readonly missingRefreshCookieCode?: number;
 }
 export interface SessionUserMapping<U extends SessionUser> {
     readonly mapUser: (payload: unknown) => U;
@@ -1492,6 +1520,7 @@ export interface PendingAuthentication {
     readonly requires: readonly string[];
 }
 export type RefreshFailureKind = "rejected" | "retryable" | "failed";
+export type RefreshRejectionReason = "missingCookie";
 export type LoginResult<P extends PendingAuthentication = PendingAuthentication> = {
     readonly kind: "authenticated";
     readonly tokens: SessionTokens;
@@ -1506,7 +1535,11 @@ export type RefreshResult<P extends PendingAuthentication = PendingAuthenticatio
     readonly kind: "interactionRequired";
     readonly pending: P;
 } | {
-    readonly kind: RefreshFailureKind;
+    readonly kind: "rejected";
+    readonly error: unknown;
+    readonly reason?: RefreshRejectionReason;
+} | {
+    readonly kind: Exclude<RefreshFailureKind, "rejected">;
     readonly error: unknown;
 };
 export type LoginOutcome<P extends PendingAuthentication = PendingAuthentication> = {
@@ -1523,13 +1556,16 @@ export type RefreshOutcome<P extends PendingAuthentication = PendingAuthenticati
     readonly kind: "interactionRequired";
     readonly pending: P;
 } | {
-    readonly kind: RefreshFailureKind;
+    readonly kind: "rejected";
+    readonly error: unknown;
+    readonly reason?: RefreshRejectionReason;
+} | {
+    readonly kind: Exclude<RefreshFailureKind, "rejected">;
     readonly error: unknown;
 } | {
     readonly kind: "superseded";
 };
 export declare function classifyRefreshError(error: unknown): RefreshFailureKind;
-export declare function isRefreshCookieMissing(error: unknown): boolean;
 ```
 
 ## dist/session/session-persistence.d.ts
