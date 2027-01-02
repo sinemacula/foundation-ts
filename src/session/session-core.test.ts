@@ -456,6 +456,27 @@ async function signedIn(signedIn: SessionTokens, revision = 1): Promise<Fixture>
     return built;
 }
 
+/** A signed-in fixture with a second state over the same fakes. */
+interface SharedFixture extends Fixture {
+    /** The second state, as another context holding the same session. */
+    readonly other: SessionState;
+}
+
+/**
+ * Build a fixture signed in with the given tokens and a second state hydrated
+ * from the same store, the two sharing one exchange lock as contexts do.
+ */
+async function twoSignedIn(signedInWith: SessionTokens): Promise<SharedFixture> {
+    const built = await signedIn(signedInWith);
+    const context = { ...built.context, exchangeLock: new InProcessSessionLock() };
+    const other = createInitialSessionState();
+
+    await hydrateSession(other, context);
+    built.persistence.operations.length = 0;
+
+    return { ...built, context, other };
+}
+
 /**
  * A device fingerprint that cannot be read.
  */
@@ -558,6 +579,19 @@ async function flush(): Promise<void> {
     await new Promise<void>(resolve => {
         setTimeout(resolve, 0);
     });
+}
+
+/**
+ * Tell whether a promise settles once every queued microtask has run.
+ */
+function settles(promise: Promise<unknown>): Promise<boolean> {
+    return Promise.race([
+        promise.then(
+            () => true,
+            () => true,
+        ),
+        flush().then(() => false),
+    ]);
 }
 
 describe('createInitialSessionState', () => {
@@ -2496,6 +2530,134 @@ describe('refreshSession', () => {
         expect(state).toStrictEqual(createInitialSessionState());
         expect(persistence.operations).toStrictEqual(['load', 'clear@1', 'clear@1', 'clear@2', 'load']);
         expect(persistence.snapshot).toStrictEqual({ revision: 3, session: null });
+    });
+
+    it.each([
+        ['a clear', clearSession, []],
+        ['a sign-out', logoutSession, [tokens('a')]],
+    ])(
+        'keeps another context from presenting the spent token until %s that overtook its request lands',
+        async (_label, end, logouts) => {
+            const { state, other, api, persistence, context } = await twoSignedIn(tokens('a'));
+            const response = deferred<RefreshResult>();
+            const gate = deferred<undefined>();
+            api.refreshes.push(response.promise);
+
+            const refresh = refreshSession(state, context);
+
+            await flush();
+            persistence.clearGate = gate.promise;
+            const ending = end(state, context);
+            const next = refreshSession(other, context);
+
+            response.resolve({ kind: 'refreshed', tokens: tokens('b') });
+
+            await expect(settles(refresh)).resolves.toBe(false);
+            expect(api.refreshCalls).toStrictEqual(['refresh-a']);
+
+            gate.resolve(undefined);
+            await ending;
+
+            await expect(refresh).resolves.toStrictEqual({ kind: 'superseded' });
+            await expect(next).resolves.toStrictEqual({ kind: 'superseded' });
+            expect(api.refreshCalls).toStrictEqual(['refresh-a']);
+            expect(api.logoutCalls).toStrictEqual(logouts);
+            expect(other).toStrictEqual(createInitialSessionState());
+            expect(persistence.snapshot).toStrictEqual({ revision: 2, session: null });
+        },
+    );
+
+    it('keeps another context from presenting the spent token until a clear that overtook the rotation before it was saved lands', async () => {
+        const { state, other, api, persistence, context } = await twoSignedIn(tokens('a'));
+        const response = deferred<RefreshResult>();
+        const loadGate = deferred<undefined>();
+        const clearGate = deferred<undefined>();
+        api.refreshes.push(response.promise);
+
+        const refresh = refreshSession(state, context);
+
+        await flush();
+        persistence.loadGate = loadGate.promise;
+        const hydrate = hydrateSession(state, context);
+
+        response.resolve({ kind: 'refreshed', tokens: tokens('b') });
+        await flush();
+        persistence.clearGate = clearGate.promise;
+        const clear = clearSession(state, context);
+        const next = refreshSession(other, context);
+
+        loadGate.resolve(undefined);
+        await hydrate;
+
+        await expect(settles(refresh)).resolves.toBe(false);
+        expect(api.refreshCalls).toStrictEqual(['refresh-a']);
+
+        clearGate.resolve(undefined);
+        await clear;
+
+        await expect(refresh).resolves.toStrictEqual({ kind: 'superseded' });
+        await expect(next).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(api.refreshCalls).toStrictEqual(['refresh-a']);
+        expect(other).toStrictEqual(createInitialSessionState());
+        expect(persistence.operations).toStrictEqual(['load', 'load', 'clear@1', 'load']);
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: null });
+    });
+
+    it('keeps another context from presenting the spent token until a clear queued behind a failed save of the rotation lands', async () => {
+        const { state, other, api, persistence, context } = await twoSignedIn(tokens('a'));
+        const saveGate = deferred<undefined>();
+        const clearGate = deferred<undefined>();
+        api.refreshes.push({ kind: 'refreshed', tokens: tokens('b') });
+        persistence.saveGate = saveGate.promise;
+        persistence.saveFailure = new Error('quota');
+
+        const refresh = refreshSession(state, context);
+
+        await flush();
+        persistence.clearGate = clearGate.promise;
+        const clear = clearSession(state, context);
+        const next = refreshSession(other, context);
+
+        saveGate.resolve(undefined);
+
+        await expect(settles(refresh)).resolves.toBe(false);
+        expect(api.refreshCalls).toStrictEqual(['refresh-a']);
+
+        clearGate.resolve(undefined);
+        await clear;
+
+        await expect(refresh).resolves.toStrictEqual({ kind: 'superseded' });
+        await expect(next).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(api.refreshCalls).toStrictEqual(['refresh-a']);
+        expect(other).toStrictEqual(createInitialSessionState());
+        expect(persistence.operations).toStrictEqual(['load', 'save@1:access-b', 'clear@1', 'load']);
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: null });
+    });
+
+    it('settles only once a clear that overtook its request has failed to persist, leaving the spent pair stored', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const response = deferred<RefreshResult>();
+        const gate = deferred<undefined>();
+        const failure = new Error('unavailable');
+        api.refreshes.push(response.promise);
+
+        const refresh = refreshSession(state, context);
+
+        await flush();
+        persistence.clearGate = gate.promise;
+        persistence.clearFailure = failure;
+        const clear = clearSession(state, context).catch((error: unknown) => error);
+
+        response.resolve({ kind: 'refreshed', tokens: tokens('b') });
+
+        await expect(settles(refresh)).resolves.toBe(false);
+
+        gate.resolve(undefined);
+
+        await expect(refresh).resolves.toStrictEqual({ kind: 'superseded' });
+        await expect(clear).resolves.toBe(failure);
+        expect(state).toStrictEqual(createInitialSessionState());
+        expect(persistence.snapshot).toStrictEqual({ revision: 1, session: persisted('a') });
     });
 
     it('runs every exchange under the context exchange lock', async () => {
