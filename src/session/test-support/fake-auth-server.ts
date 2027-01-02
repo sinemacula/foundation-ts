@@ -1,7 +1,7 @@
 /**
  * In-memory authentication server for session tests: rotation, grace, replay,
  * supersession, sign-out and step-up as the authentication package applies
- * them.
+ * them, and switching between accounts.
  *
  * @author      Ben Carey <bdmc@sinemacula.co.uk>
  * @copyright   2026 Sine Macula Limited
@@ -9,16 +9,26 @@
 
 import { HttpError } from '../../http/http-error';
 import type { PasswordCredentials, SessionApi } from '../session-api';
-import type { RefreshResult } from '../session-outcomes';
+import type { PendingAuthentication, RefreshResult, SwitchResult } from '../session-outcomes';
 import { classifyRefreshError } from '../session-outcomes';
 import type { SessionTokens } from '../session-tokens';
 import type { SessionUser } from '../session-user';
 
-/** Why the server revoked a session. */
-export type FakeRevocationReason = 'signed_out' | 'rotation_reuse' | 'superseded';
+/** Why the server revoked a session; `pending` when a switch left it awaiting a further step. */
+export type FakeRevocationReason = 'signed_out' | 'rotation_reuse' | 'superseded' | 'pending';
 
 /** A request the fake serves. */
-export type FakeAuthOperation = 'login' | 'refresh' | 'logout' | 'currentUser';
+export type FakeAuthOperation = 'login' | 'refresh' | 'switch' | 'logout' | 'currentUser';
+
+/**
+ * How the fake answers a switch to a destination instead of switching.
+ *
+ * - `pending`: the destination needs a further step; the session stops working
+ * - `refused`: the destination is refused, leaving the session as it was
+ * - `lost`: the server switches, then the answer is lost on the way back, as
+ *   when a proxy answers 502
+ */
+export type FakeSwitchAnswer = 'pending' | 'refused' | 'lost';
 
 /** Options for {@link FakeAuthServer}. */
 export interface FakeAuthServerOptions {
@@ -39,6 +49,9 @@ export interface FakeAuthServerOptions {
 
     /** The password every identity signs in with. Default 'secret'. */
     readonly password?: string;
+
+    /** How a switch to each destination named is answered instead of switching. Default none. */
+    readonly destinations?: Readonly<Record<string, FakeSwitchAnswer>>;
 }
 
 /** Options for one context's gateway over the fake. */
@@ -55,8 +68,11 @@ export interface FakeServerSession {
     /** The session id. */
     readonly id: string;
 
-    /** The identity the session belongs to. */
+    /** The identity that signed the session in. */
     readonly owner: string;
+
+    /** The account the session acts as: its owner until a switch moves it. */
+    readonly principal: string;
 
     /** The current rotation id. */
     readonly rotation: number;
@@ -109,6 +125,9 @@ interface AccessGrant {
     /** The session the token belongs to. */
     readonly session: string;
 
+    /** The account the token was issued to act as. */
+    readonly principal: string;
+
     /** When the token expires. */
     readonly expiresAt: number;
 }
@@ -116,10 +135,13 @@ interface AccessGrant {
 const REFRESH_TOKEN = /^refresh-(s\d+)-(\d+)$/u;
 
 /**
- * Serve the session endpoints from memory. Sign-in, refresh and sign-out
- * responses set or delete the refresh cookie in one jar every context shares;
- * refusals are `HttpError(401)`, with reason `missingCookie` when a cookie
- * refresh arrives without the cookie, and a wrong password `HttpError(422)`.
+ * Serve the session endpoints from memory. Sign-in, refresh, switch and
+ * sign-out responses set or delete the refresh cookie in one jar every context
+ * shares; refusals are `HttpError(401)`, with reason `missingCookie` when a
+ * cookie refresh or switch arrives without the cookie, a wrong password
+ * `HttpError(422)`, a refused destination `HttpError(403)` and a lost switch
+ * answer `HttpError(502)`. A switch is judged as a refresh is, then rotates the
+ * session and moves it to the destination, which becomes its principal.
  */
 export class FakeAuthServer {
     /** Every request served, in order. */
@@ -149,6 +171,9 @@ export class FakeAuthServer {
     /** The password every identity signs in with. */
     readonly #password: string;
 
+    /** How a switch to each destination named is answered. */
+    readonly #destinations: Readonly<Record<string, FakeSwitchAnswer>>;
+
     /** The refresh cookie the shared jar holds, or null. */
     #jar: string | null = null;
 
@@ -162,6 +187,7 @@ export class FakeAuthServer {
         this.#cookie = options.transport === 'cookie';
         this.#cookiesBlocked = options.cookiesBlocked ?? false;
         this.#password = options.password ?? 'secret';
+        this.#destinations = options.destinations ?? {};
     }
 
     /**
@@ -210,6 +236,13 @@ export class FakeAuthServer {
     }
 
     /**
+     * Resolve the account an access token was issued to act as, live or not.
+     */
+    principalOf(accessToken: string | null): string | undefined {
+        return accessToken === null ? undefined : this.#grants.get(accessToken)?.principal;
+    }
+
+    /**
      * Issue a new access token for the live session a bearer token belongs to,
      * as a confirmation endpoint does once the person has confirmed who they
      * are, leaving its rotation and the cookie jar untouched.
@@ -229,7 +262,9 @@ export class FakeAuthServer {
     /**
      * Build one context's gateway over the server.
      */
-    api(options: FakeAuthApiOptions): SessionApi<SessionUser, PasswordCredentials> {
+    api(
+        options: FakeAuthApiOptions,
+    ): SessionApi<SessionUser, PasswordCredentials, PendingAuthentication, unknown, string> {
         /** Send a request once the context lets it go, then serve it. */
         const send = async <T>(
             operation: FakeAuthOperation,
@@ -261,6 +296,21 @@ export class FakeAuthServer {
                     );
                 } catch (error) {
                     return { kind: classifyRefreshError(error), error };
+                }
+            },
+            switch: async (destination, refreshToken): Promise<SwitchResult> => {
+                try {
+                    return await send(
+                        'switch',
+                        jar => ({ bearer: null, refreshToken: this.#cookie ? jar : refreshToken }),
+                        request => this.#switch(destination, request.refreshToken),
+                    );
+                } catch (error) {
+                    if (error instanceof HttpError && error.status === 401) {
+                        return { kind: 'rejected', error };
+                    }
+
+                    throw error;
                 }
             },
             logout: tokens =>
@@ -304,6 +354,7 @@ export class FakeAuthServer {
         const record: SessionRecord = {
             id,
             owner: credentials.email,
+            principal: credentials.email,
             rotation: this.#next(),
             previous: null,
             rotatedAt: null,
@@ -336,6 +387,42 @@ export class FakeAuthServer {
     }
 
     /**
+     * Move the session the presented token proves to the destination, rotating
+     * it, unless the destination is answered otherwise.
+     */
+    #switch(destination: string, presented: string | null): SwitchResult {
+        if (this.#cookie && presented === null) {
+            return { kind: 'rejected', error: refused(), reason: 'missingCookie' };
+        }
+
+        const { record } = this.#judge(presented);
+        const answer = this.#destinations[destination];
+
+        if (answer === 'refused') {
+            return { kind: 'destinationRefused', error: new HttpError(403, 'The destination is not available.') };
+        }
+
+        if (answer === 'pending') {
+            record.revoked = 'pending';
+
+            return { kind: 'interactionRequired', pending: { credential: `pending-${record.id}`, requires: ['mfa'] } };
+        }
+
+        record.previous = record.rotation;
+        record.rotation = this.#next();
+        record.rotatedAt = this.#now();
+        record.principal = destination;
+
+        const tokens = this.#issue(record);
+
+        if (answer === 'lost') {
+            throw new HttpError(502, 'Bad Gateway.');
+        }
+
+        return { kind: 'switched', tokens };
+    }
+
+    /**
      * Sign out by a live bearer token, else by the refresh credential; a cookie
      * sign-out deletes the cookie either way.
      */
@@ -356,16 +443,18 @@ export class FakeAuthServer {
     }
 
     /**
-     * Resolve the user of the session a live bearer token belongs to.
+     * Resolve the user a live bearer token acts as: the account it was issued
+     * for, with the email of the identity that signed in.
      */
     #user(bearer: string | null): SessionUser {
         const record = this.#bearer(bearer);
+        const principal = this.principalOf(bearer);
 
-        if (record === undefined) {
+        if (record === undefined || principal === undefined) {
             throw refused();
         }
 
-        return { id: record.owner, email: record.owner, name: null, permissions: [] };
+        return { id: principal, email: record.owner, name: null, permissions: [] };
     }
 
     /**
@@ -437,13 +526,13 @@ export class FakeAuthServer {
     }
 
     /**
-     * Issue an access token for a session.
+     * Issue an access token for a session, acting as its current principal.
      */
     #grant(record: SessionRecord): Pick<SessionTokens, 'accessToken' | 'expiresAtEpochMs'> {
         const accessToken = `access-${record.id}-${String(this.#next())}`;
         const expiresAt = this.#now() + this.#accessTtlMs;
 
-        this.#grants.set(accessToken, { session: record.id, expiresAt });
+        this.#grants.set(accessToken, { session: record.id, principal: record.principal, expiresAt });
 
         return { accessToken, expiresAtEpochMs: expiresAt };
     }

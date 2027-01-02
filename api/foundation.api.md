@@ -1801,10 +1801,12 @@ Exported as `@sinemacula/foundation/session/test-support/fake-auth-server`.
 
 ```ts
 import type { PasswordCredentials, SessionApi } from "../session-api.js";
+import type { PendingAuthentication } from "../session-outcomes.js";
 import type { SessionTokens } from "../session-tokens.js";
 import type { SessionUser } from "../session-user.js";
-export type FakeRevocationReason = "signed_out" | "rotation_reuse" | "superseded";
-export type FakeAuthOperation = "login" | "refresh" | "logout" | "currentUser";
+export type FakeRevocationReason = "signed_out" | "rotation_reuse" | "superseded" | "pending";
+export type FakeAuthOperation = "login" | "refresh" | "switch" | "logout" | "currentUser";
+export type FakeSwitchAnswer = "pending" | "refused" | "lost";
 export interface FakeAuthServerOptions {
     readonly now: () => number;
     readonly graceMs?: number;
@@ -1812,6 +1814,7 @@ export interface FakeAuthServerOptions {
     readonly transport?: "body" | "cookie";
     readonly cookiesBlocked?: boolean;
     readonly password?: string;
+    readonly destinations?: Readonly<Record<string, FakeSwitchAnswer>>;
 }
 export interface FakeAuthApiOptions {
     readonly accessToken: () => string | null;
@@ -1820,6 +1823,7 @@ export interface FakeAuthApiOptions {
 export interface FakeServerSession {
     readonly id: string;
     readonly owner: string;
+    readonly principal: string;
     readonly rotation: number;
     readonly previous: number | null;
     readonly rotatedAt: number | null;
@@ -1839,8 +1843,9 @@ export declare class FakeAuthServer {
     sessions(): FakeServerSession[];
     sessionOf(accessToken: string | null): FakeServerSession | undefined;
     issuerOf(accessToken: string | null): FakeServerSession | undefined;
+    principalOf(accessToken: string | null): string | undefined;
     stepUp(accessToken: string | null): Pick<SessionTokens, "accessToken" | "expiresAtEpochMs">;
-    api(options: FakeAuthApiOptions): SessionApi<SessionUser, PasswordCredentials>;
+    api(options: FakeAuthApiOptions): SessionApi<SessionUser, PasswordCredentials, PendingAuthentication, unknown, string>;
 }
 ```
 
