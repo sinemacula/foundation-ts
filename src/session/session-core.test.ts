@@ -3825,6 +3825,39 @@ describe('switchSession', () => {
         expect(persistence.snapshot).toStrictEqual({ revision: 4, session: persisted('c', 'lineage-1') });
     });
 
+    it('reads the store before asking when a hydration that read before another rotation dropped the pair it was to persist', async () => {
+        const { state, api, persistence, context, other } = await twoSignedIn(tokens('a'));
+        const gate = deferred<undefined>();
+        const answer = deferred<undefined>();
+        api.refreshes.push({ kind: 'refreshed', tokens: tokens('b') });
+        await refreshSession(other, context);
+        persistence.saveGate = gate.promise;
+        persistence.saveFailure = new Error('quota');
+
+        const replacing = replaceAccessToken(state, context, stepUp(state));
+
+        await flush();
+        persistence.loadAnswerGate = answer.promise;
+        const hydrate = hydrateSession(state, context);
+
+        gate.resolve(undefined);
+        await replacing;
+        await flush();
+        api.refreshes.push({ kind: 'refreshed', tokens: tokens('c') });
+        api.switches.push(switched('d'));
+        api.users.push(BOB);
+        await refreshSession(other, context);
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+        answer.resolve(undefined);
+        await hydrate;
+
+        await expect(switching).resolves.toStrictEqual({ kind: 'switched' });
+        expect(api.switchCalls).toStrictEqual([{ input: NORTH, refreshToken: 'refresh-c' }]);
+        expect(persistence.snapshot).toStrictEqual({ revision: 4, session: persisted('d', 'lineage-1') });
+    });
+
     it.each([
         ['a pending session', { kind: 'interactionRequired', pending: PENDING }],
         ['a refused refresh credential', REJECTED],
