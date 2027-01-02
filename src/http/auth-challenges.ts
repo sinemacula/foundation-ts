@@ -135,7 +135,7 @@ class ChallengeScanner {
 
         const value = this.#peek() === '"' ? this.#quoted() : this.#token() || null;
 
-        return value !== null && this.#isAtBoundary() ? value : null;
+        return this.#isAtBoundary() ? value : null;
     }
 
     /**

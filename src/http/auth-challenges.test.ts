@@ -38,6 +38,7 @@ describe('parseAuthChallenges', () => {
     it.each<[string, string, Parsed[]]>([
         ['an empty field', '', []],
         ['only separators', ' ,\t, ', []],
+        ['leading whitespace', ' \tBearer error=x', [challenge('bearer', { error: 'x' })]],
         ['a scheme alone', 'Bearer', [challenge('bearer')]],
         ['one challenge', 'Bearer realm="api"', [challenge('bearer', { realm: 'api' })]],
         [
