@@ -84,7 +84,8 @@ any other failure rejects with a `RuntimeEnvironmentError`. The installed servic
 The `HttpClient` verbs resolve only the decoded body. `send(method, path, { body, ...options })` and
 `downloadResponse(path, options)` resolve `{ status, headers, body }` through the same interceptors, refresh, timeout,
 cancellation, retry and error notification. `send` can give a DELETE a body, which `delete` cannot, and rejects a GET
-given any body but `undefined` with a `TypeError` before any interceptor runs. Only `downloadResponse` decodes a Blob.
+given any body but `undefined` with a `TypeError` before any interceptor runs. `send<Blob>` does not decode a Blob;
+`download` and `downloadResponse` do.
 
 Headers are a frozen record keyed by lower-case name, so look them up as `headers['etag']`. A name repeated in the
 response has its values joined with a comma and a space, and `set-cookie` and `set-cookie2` are omitted. `HttpError` and
