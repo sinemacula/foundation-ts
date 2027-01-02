@@ -8,6 +8,7 @@
 
 import { describe, expect, it } from 'vitest';
 
+import { HttpError } from '../http/http-error';
 import { MemoryStorage } from '../storage/memory-storage';
 import { InProcessSessionLock } from './in-process-session-lock';
 import { KeyValueSessionPersistence } from './key-value-session-persistence';
@@ -488,6 +489,20 @@ describe('contexts sharing a persisted session', () => {
         expect(built.server.sessions().map(session => session.revoked)).toStrictEqual([null, 'signed_out']);
         await expect(refreshSession(b.state, b.context)).resolves.toHaveProperty('kind', 'rejected');
         expect(b.state).toStrictEqual(createInitialSessionState());
+        expect(JSON.parse(built.storage.get('auth.session') ?? 'null')).toMatchObject({ session: null });
+    });
+
+    it('lose the session, told the cookie was missing, when the browser blocks the refresh cookie', async () => {
+        const built = world({ transport: 'cookie', cookiesBlocked: true });
+        const a = built.tab();
+
+        await expect(loginWithCredentials(a.state, a.context, ALICE)).resolves.toStrictEqual({ kind: 'authenticated' });
+        await expect(refreshSession(a.state, a.context)).resolves.toStrictEqual({
+            kind: 'rejected',
+            error: expect.any(HttpError),
+            reason: 'missingCookie',
+        });
+        expect(a.state).toStrictEqual(createInitialSessionState());
         expect(JSON.parse(built.storage.get('auth.session') ?? 'null')).toMatchObject({ session: null });
     });
 

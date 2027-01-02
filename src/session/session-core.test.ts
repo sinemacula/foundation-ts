@@ -327,6 +327,11 @@ const CREDENTIALS: PasswordCredentials = { email: 'alice@example.com', password:
 const ALICE: SessionUser = { id: 'u1', email: 'alice@example.com', name: 'Alice', permissions: [] };
 const BOB: SessionUser = { id: 'u2', email: 'bob@example.com', name: 'Bob', permissions: [] };
 const REJECTED = { kind: 'rejected', error: null } as const;
+const MISSING_COOKIE = {
+    kind: 'rejected',
+    error: new HttpError(401, 'Unauthenticated.'),
+    reason: 'missingCookie',
+} as const;
 const PENDING = { credential: 'pending', requires: ['mfa'] };
 
 /**
@@ -1420,6 +1425,7 @@ describe('refreshSession', () => {
     it.each([
         ['persist a rotation', { kind: 'refreshed', tokens: tokens('b') }],
         ['clear a refused session', REJECTED],
+        ['clear a session refused for a missing cookie', MISSING_COOKIE],
     ] as const)('leaves the store alone when a clear overtakes it before it can %s', async (_label, result) => {
         const { state, api, persistence, context } = await signedIn(tokens('a'));
         const response = deferred<RefreshResult>();
@@ -1656,7 +1662,7 @@ describe('refreshSession', () => {
         expect(tokensOf(state)).toStrictEqual(tokens('a'));
     });
 
-    it('classifies a thrown 401 as a rejection, clearing the session', async () => {
+    it('classifies a thrown 401 as a rejection without a reason, clearing the session', async () => {
         const { state, api, persistence, context } = await signedIn(tokens('a'));
         const error = new HttpError(401, 'Unauthorized');
         api.refreshes.push(error);
@@ -1668,6 +1674,7 @@ describe('refreshSession', () => {
 
     it.each([
         ['a rejection', REJECTED],
+        ['a rejection for a missing cookie, keeping its reason', MISSING_COOKIE],
         ['a return to pending', { kind: 'interactionRequired', pending: PENDING }],
     ] as const)('clears the persisted session on %s', async (_label, result) => {
         const { state, api, persistence, context } = await signedIn(tokens('a'));
@@ -1688,6 +1695,9 @@ describe('refreshSession', () => {
         ['another sign-in', REJECTED, tokens('b'), OTHER, { kind: 'superseded' }, null],
         ['a rotation', REJECTED, tokens('b'), HELD, { kind: 'refreshed' }, ALICE],
         ['a sign-out', { kind: 'interactionRequired', pending: PENDING }, null, OTHER, { kind: 'superseded' }, null],
+        ['another sign-in over a missing cookie', MISSING_COOKIE, tokens('b'), OTHER, { kind: 'superseded' }, null],
+        ['a rotation over a missing cookie', MISSING_COOKIE, tokens('b'), HELD, { kind: 'refreshed' }, ALICE],
+        ['a sign-out over a missing cookie', MISSING_COOKIE, null, OTHER, { kind: 'superseded' }, null],
     ] as const)(
         'adopts %s persisted during a refused request instead of clearing',
         async (_label, result, written, lineage, outcome, user) => {
@@ -1711,6 +1721,7 @@ describe('refreshSession', () => {
 
     it.each([
         ['a rejection', REJECTED],
+        ['a rejection for a missing cookie', MISSING_COOKIE],
         ['a return to pending', { kind: 'interactionRequired', pending: PENDING }],
     ] as const)(
         'reports a failure when persistence cannot be cleared on %s, never re-adopting the refused pair',
@@ -1733,6 +1744,7 @@ describe('refreshSession', () => {
     it.each([
         ['a rotation', { kind: 'refreshed', tokens: tokens('b') }],
         ['a transient failure', { kind: 'retryable', error: null }],
+        ['a rejection for a missing cookie', MISSING_COOKIE],
     ] as const)('is superseded by a sign-out during the request, whatever it answers: %s', async (_label, result) => {
         const { state, api, persistence, context } = await signedIn(tokens('a'));
         const response = deferred<RefreshResult>();

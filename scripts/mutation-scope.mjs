@@ -20,6 +20,7 @@ const TEST_SOURCES = [
     ['src/http/url-search-params-surface.test.ts', 'src/http/fetch-http-client.ts'],
     ['src/session/session-core.property.test.ts', 'src/session/session-core.ts'],
     ['src/session/session-delayed-visibility.integration.test.ts', 'src/session/record-session-persistence.ts'],
+    ['src/session/session-multi-context.integration.test.ts', 'src/session/session-core.ts'],
     ['src/session/session-persistence-integration.test.ts', 'src/session/session-core.ts'],
 ];
 

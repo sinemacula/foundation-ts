@@ -11,7 +11,7 @@ import { createBearerTokenInterceptor } from '../http/bearer-token-interceptor';
 import type { FetchHttpClientOptions } from '../http/fetch-http-client';
 import { FetchHttpClient } from '../http/fetch-http-client';
 import type { HttpClient, HttpMethod, HttpRequestOptions, HttpResponse, HttpSendOptions } from '../http/http-client';
-import { HttpError, NetworkError, TimeoutError } from '../http/http-error';
+import { ApiErrorCode, HttpError, NetworkError, TimeoutError } from '../http/http-error';
 import type { DefaultSessionApiOptions } from './default-session-api';
 import { createDefaultSessionApi } from './default-session-api';
 import type { PasswordCredentials, SessionApi, SessionDevice } from './session-api';
@@ -171,6 +171,7 @@ const QUIET = { retryOnUnauthorized: false, notifyOnError: false };
 const COOKIE_QUIET = { ...COOKIE, ...QUIET };
 const HELD = { accessToken: 'captured', refreshToken: 'held', expiresAtEpochMs: null };
 const BEARER = { Authorization: 'Bearer captured' };
+const MISSING_COOKIE_CODE = 30001;
 
 /**
  * Build a documented session response body.
@@ -476,6 +477,78 @@ describe('createDefaultSessionApi', () => {
 
             expect(result.kind).toBe('failed');
             expect(result).toHaveProperty('error', expect.any(SessionError));
+        });
+    });
+
+    describe('missing refresh cookie', () => {
+        it.each([MISSING_COOKIE_CODE, 0])(
+            'rejects a cookie refresh answered 401 with the configured code %i as a missing cookie',
+            async code => {
+                const http = new FakeHttpClient();
+                const error = new HttpError(401, 'Unauthenticated.', null, { code });
+                http.queueError(error);
+
+                await expect(
+                    gateway(http, { transport: 'cookie', missingRefreshCookieCode: code }).refresh(null),
+                ).resolves.toStrictEqual({ kind: 'rejected', error, reason: 'missingCookie' });
+            },
+        );
+
+        it.each([
+            ['another code', { missingRefreshCookieCode: MISSING_COOKIE_CODE }, ApiErrorCode.Unauthenticated],
+            ['no code', { missingRefreshCookieCode: MISSING_COOKIE_CODE }, null],
+            ['a code when none is configured', {}, MISSING_COOKIE_CODE],
+            ['the API version code when none is configured', {}, ApiErrorCode.ApiVersionRequired],
+        ] as const)('rejects a cookie refresh answered 401 with %s without a reason', async (_label, options, code) => {
+            const http = new FakeHttpClient();
+            const error = new HttpError(401, 'Unauthenticated.', null, { code });
+            http.queueError(error);
+
+            await expect(gateway(http, { transport: 'cookie', ...options }).refresh(null)).resolves.toStrictEqual({
+                kind: 'rejected',
+                error,
+            });
+        });
+
+        it.each([
+            [400, 'failed'],
+            [403, 'failed'],
+            [429, 'retryable'],
+            [503, 'retryable'],
+        ])('classifies a %i carrying the configured code as %s, without a reason', async (status, kind) => {
+            const http = new FakeHttpClient();
+            const error = new HttpError(status, 'Refused', null, { code: MISSING_COOKIE_CODE });
+            http.queueError(error);
+
+            await expect(
+                gateway(http, { transport: 'cookie', missingRefreshCookieCode: MISSING_COOKIE_CODE }).refresh(null),
+            ).resolves.toStrictEqual({ kind, error });
+        });
+
+        it('never reads a missing API version as a missing cookie, even when its code is configured', async () => {
+            const http = new FakeHttpClient();
+            const error = new HttpError(400, 'API version required.', null, { code: ApiErrorCode.ApiVersionRequired });
+            http.queueError(error);
+
+            await expect(
+                gateway(http, {
+                    transport: 'cookie',
+                    missingRefreshCookieCode: ApiErrorCode.ApiVersionRequired,
+                }).refresh(null),
+            ).resolves.toStrictEqual({ kind: 'failed', error });
+        });
+
+        it('ignores the configured code in body transport', async () => {
+            const http = new FakeHttpClient();
+            const error = new HttpError(401, 'Unauthenticated.', null, { code: MISSING_COOKIE_CODE });
+            http.queueError(error);
+
+            await expect(
+                gateway(http, { missingRefreshCookieCode: MISSING_COOKIE_CODE }).refresh('held'),
+            ).resolves.toStrictEqual({ kind: 'rejected', error });
+            expect(http.calls).toStrictEqual([
+                { method: 'POST', path: 'auth/refresh', body: wire([['refresh_token', 'held']]), options: QUIET },
+            ]);
         });
     });
 
@@ -811,6 +884,24 @@ describe('createDefaultSessionApi over FetchHttpClient', () => {
         expect(result.kind).toBe('rejected');
         expect(result).toHaveProperty('error', expect.any(HttpError));
         expect(result).toHaveProperty('error.status', 401);
+        expect(fetchFn).toHaveBeenCalledTimes(1);
+        expect(onUnauthorized).not.toHaveBeenCalled();
+        expect(onResponseError).not.toHaveBeenCalled();
+    });
+
+    it('reports a cookie refresh refused for its missing cookie with the reason, sending it once', async () => {
+        const { http, fetchFn, onUnauthorized, onResponseError } = scripted([
+            answer(401, JSON.stringify({ error: { code: MISSING_COOKIE_CODE } })),
+        ]);
+
+        const result = await gateway(http, {
+            transport: 'cookie',
+            missingRefreshCookieCode: MISSING_COOKIE_CODE,
+        }).refresh(null);
+
+        expect(result).toStrictEqual({ kind: 'rejected', error: expect.any(HttpError), reason: 'missingCookie' });
+        expect(result).toHaveProperty('error.status', 401);
+        expect(result).toHaveProperty('error.code', MISSING_COOKIE_CODE);
         expect(fetchFn).toHaveBeenCalledTimes(1);
         expect(onUnauthorized).not.toHaveBeenCalled();
         expect(onResponseError).not.toHaveBeenCalled();

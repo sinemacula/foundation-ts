@@ -7,7 +7,7 @@
  * @copyright   2026 Sine Macula Limited
  */
 
-import { ApiErrorCode, HttpError } from '../../http/http-error';
+import { HttpError } from '../../http/http-error';
 import type { PasswordCredentials, SessionApi } from '../session-api';
 import type { RefreshResult } from '../session-outcomes';
 import { classifyRefreshError } from '../session-outcomes';
@@ -118,8 +118,8 @@ const REFRESH_TOKEN = /^refresh-(s\d+)-(\d+)$/u;
 /**
  * Serve the session endpoints from memory. Sign-in, refresh and sign-out
  * responses set or delete the refresh cookie in one jar every context shares;
- * refusals are `HttpError(401)`, carrying the missing refresh cookie code when
- * a cookie refresh arrives without one, and a wrong password `HttpError(422)`.
+ * refusals are `HttpError(401)`, with reason `missingCookie` when a cookie
+ * refresh arrives without the cookie, and a wrong password `HttpError(422)`.
  */
 export class FakeAuthServer {
     /** Every request served, in order. */
@@ -254,13 +254,11 @@ export class FakeAuthServer {
                 ),
             refresh: async (refreshToken): Promise<RefreshResult> => {
                 try {
-                    const tokens = await send(
+                    return await send(
                         'refresh',
                         jar => ({ bearer: null, refreshToken: this.#cookie ? jar : refreshToken }),
                         request => this.#refresh(request.refreshToken),
                     );
-
-                    return { kind: 'refreshed', tokens };
                 } catch (error) {
                     return { kind: classifyRefreshError(error), error };
                 }
@@ -321,9 +319,9 @@ export class FakeAuthServer {
      * Rotate the session the presented token proves, or answer a grace retry
      * with its current rotation.
      */
-    #refresh(presented: string | null): SessionTokens {
+    #refresh(presented: string | null): RefreshResult {
         if (this.#cookie && presented === null) {
-            throw new HttpError(401, 'Unauthenticated.', null, { code: ApiErrorCode.RefreshCookieMissing });
+            return { kind: 'rejected', error: refused(), reason: 'missingCookie' };
         }
 
         const { record, current } = this.#judge(presented);
@@ -334,7 +332,7 @@ export class FakeAuthServer {
             record.rotatedAt = this.#now();
         }
 
-        return this.#issue(record);
+        return { kind: 'refreshed', tokens: this.#issue(record) };
     }
 
     /**

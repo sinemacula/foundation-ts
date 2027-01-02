@@ -9,10 +9,7 @@ import type { HttpClient, HttpRequestOptions, QueryParameters } from '../http/ht
 import type { ApiQuery } from './api-query';
 import type { ListResult, ResourceMapper } from './envelope';
 import { unwrapItem, unwrapList } from './envelope';
-import { QueryError } from './query-error';
-
-/** The id segments that would address the collection or a parent path. */
-const INVALID_SEGMENTS: readonly string[] = ['', '.', '..'];
+import { resourcePath } from './resource-path';
 
 /** Construction options for {@link ResourceClient}. */
 export interface ResourceClientOptions<Value> {
@@ -30,9 +27,8 @@ export interface ResourceClientOptions<Value> {
  * A typed CRUD client for a single API resource, built on {@link HttpClient}
  * and the laravel-api-toolkit response envelope.
  *
- * Ids are raw values: each `/`-separated segment is percent-encoded, and an id
- * with an empty, `.` or `..` segment rejects with a {@link QueryError} before
- * any request is sent.
+ * Ids are raw values joined to the collection path by {@link resourcePath}. An
+ * invalid id rejects with a {@link QueryError} before any request is sent.
  */
 export class ResourceClient<Value> {
     /** The HTTP client used to issue requests. */
@@ -142,31 +138,6 @@ export class ResourceClient<Value> {
     async destroy(id: string, options?: HttpRequestOptions): Promise<void> {
         await this.#client.delete<void>(resourcePath(this.#path, id), options);
     }
-}
-
-/**
- * Join a resource path and an id without producing a double slash, encoding
- * each `/`-separated id segment.
- *
- * The trailing trim walks the string rather than using a `+`-then-anchor regex,
- * which backtracks polynomially on slash runs.
- *
- * @throws {@link QueryError} when an id segment is empty, `.` or `..`
- */
-function resourcePath(path: string, id: string): string {
-    const segments = id.replace(/^\/+/u, '').split('/');
-
-    if (segments.some(segment => INVALID_SEGMENTS.includes(segment))) {
-        throw new QueryError(`The resource id "${id}" is not a valid path.`);
-    }
-
-    let end = path.length;
-
-    while (path[end - 1] === '/') {
-        end -= 1;
-    }
-
-    return `${path.slice(0, end)}/${segments.map(encodeURIComponent).join('/')}`;
 }
 
 /**

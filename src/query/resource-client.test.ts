@@ -197,13 +197,24 @@ describe('ResourceClient', () => {
             const { client, resource } = createResource();
             client.queueResponse({
                 data: [widgetRecord('w1', 'Widget One')],
-                meta: { total: 1, count: 1, continue: false },
+                meta: wire([
+                    ['total', 1],
+                    ['total_capped', false],
+                    ['count', 1],
+                    ['continue', false],
+                ]),
             });
 
             const result = await resource.list();
 
             expect(result.items).toEqual([{ id: 'w1', name: 'Widget One' }]);
-            expect(result.meta).toEqual({ mode: 'length-aware', total: 1, count: 1, hasMore: false });
+            expect(result.meta).toEqual({
+                mode: 'length-aware',
+                total: 1,
+                totalCapped: false,
+                count: 1,
+                hasMore: false,
+            });
         });
 
         it('sends a GET request to the resource path', async () => {
@@ -555,7 +566,7 @@ describe('ResourceClient', () => {
 
     describe('ids', () => {
         it.each(
-            ['', '/', '//', '.', '..', 'a/../b', 'w1/', 'a//b'].flatMap(id =>
+            ['', '/', '//', '.', '..', 'a/../b', 'w1/', 'a//b', '\uD800', 'w\uDC00'].flatMap(id =>
                 idCalls(id).map(([method, call]) => [method, id, call] as const),
             ),
         )('%s rejects the id %j without a request', async (_method, id, call) => {

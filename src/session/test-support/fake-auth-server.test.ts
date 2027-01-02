@@ -9,7 +9,6 @@ import { describe, expect, it } from 'vitest';
 
 import { HttpError } from '../../http/http-error';
 import type { SessionApi } from '../session-api';
-import { isRefreshCookieMissing } from '../session-outcomes';
 import type { SessionTokens } from '../session-tokens';
 import type { FakeAuthServerOptions } from './fake-auth-server';
 import { FakeAuthServer } from './fake-auth-server';
@@ -17,6 +16,8 @@ import { FakeAuthServer } from './fake-auth-server';
 const ALICE = { email: 'alice@example.com', password: 'secret' };
 const BOB = { email: 'bob@example.com', password: 'secret' };
 const DEVICE = { uuid: 'device', os: 'macOS' };
+const REFUSED = new HttpError(401, 'Unauthenticated.');
+const MISSING_COOKIE = { kind: 'rejected', error: REFUSED, reason: 'missingCookie' };
 
 /** A server, its clock and one context's gateway. */
 interface Harness {
@@ -289,10 +290,7 @@ describe('FakeAuthServer', () => {
 
             await api.logout(await signIn(api));
 
-            const result = await api.refresh(null);
-
-            expect(result.kind).toBe('rejected');
-            expect(result.kind === 'rejected' && isRefreshCookieMissing(result.error)).toBe(true);
+            await expect(api.refresh(null)).resolves.toStrictEqual(MISSING_COOKIE);
             expect(server.requests.at(-1)).toStrictEqual({ operation: 'refresh', bearer: null, refreshToken: null });
         });
 
@@ -302,10 +300,7 @@ describe('FakeAuthServer', () => {
             await signIn(api);
 
             expect(server.cookie).toBeNull();
-
-            const result = await api.refresh(null);
-
-            expect(result.kind === 'rejected' && isRefreshCookieMissing(result.error)).toBe(true);
+            await expect(api.refresh(null)).resolves.toStrictEqual(MISSING_COOKIE);
         });
     });
 
@@ -348,10 +343,8 @@ describe('FakeAuthServer', () => {
 
     it('refuses a body refresh without a token as an ordinary rejection', async () => {
         const { api } = harness();
-        const result = await api.refresh(null);
 
-        expect(result.kind).toBe('rejected');
-        expect(result.kind === 'rejected' && isRefreshCookieMissing(result.error)).toBe(false);
+        await expect(api.refresh(null)).resolves.toStrictEqual({ kind: 'rejected', error: REFUSED });
     });
 
     it('holds a request until its gate lets it go', async () => {
