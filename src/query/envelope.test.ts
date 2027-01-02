@@ -311,7 +311,7 @@ describe('unwrapList', () => {
     });
 });
 
-describe('mapper inference', () => {
+describe('types', () => {
     it('types the unwrapped values from the mapper', () => {
         expectTypeOf(() => unwrapItem({}, mapWidget)).returns.toEqualTypeOf<Widget>();
         expectTypeOf(() => unwrapList({}, mapWidget)).returns.toEqualTypeOf<ListResult<Widget>>();
