@@ -281,7 +281,8 @@ describeFeatureFlagsContract({
 ```
 
 `session/test-support/fake-auth-server` serves the session endpoints from memory, with rotation, its grace window,
-replay revocation, cookie sign-out and a browser that blocks the cookie, for integration tests of a session wiring.
+replay revocation, cookie sign-out, a browser that blocks the cookie and `stepUp` access tokens, for integration tests
+of a session wiring.
 
 ### Offline detection
 
@@ -302,6 +303,56 @@ With the cookie transport, a browser that blocks the API's refresh cookie signs 
 the cookie. The API refuses it with `ApiErrorCode.RefreshCookieMissing`; the refresh is still `rejected` and clears the
 session, and `isRefreshCookieMissing(outcome.error)` tells it apart from an expired or revoked credential so the
 application can say why. A cookie that expired or was cleared arrives missing too.
+
+### Step-up authentication
+
+An API that needs the person to confirm who they are again answers 401 with a Bearer or DPoP
+`insufficient_user_authentication` challenge (RFC 9470). The client never offers that 401 to the unauthorized handler,
+so it spends no refresh and sends no second request: the call rejects with the `HttpError`, which the default
+response-error handler ignores like any 401. `readStepUpChallenge(error)` from
+`@sinemacula/foundation/http/step-up-challenge` returns what the challenge asks for, `{ acrValues, maxAgeSeconds }`, or
+null for any other failure. A cross-origin API must list `WWW-Authenticate` in `Access-Control-Expose-Headers`, or the
+browser hides the challenge and the 401 is treated as an expired token.
+
+Confirming the person is the application's job. Read `sessionIdentity(state)` before sending the confirmation
+request, then pass it to `replaceAccessToken` with the access token and expiry the confirmation issued. The held
+refresh token is always kept, so the confirmation must leave the refresh credential unchanged. Send the confirmation
+through the client without an explicit `Authorization` header, which a 401 retry keeps, so a token that expired while
+the person typed is still refreshed. The outcome is `replaced`; `superseded` when the session was signed out or
+replaced meanwhile, and the token discarded; or `failed` when the exchange lock failed or the token could not be
+persisted, in which case it may still be in state, unsaved, until the next hydration or refresh persists it. The client
+does not retry the refused request; send it again once the token is replaced.
+
+```ts
+async function pay(payment: Payment): Promise<void> {
+    try {
+        await api().post('payments', payment);
+    } catch (error) {
+        const challenge = readStepUpChallenge(error);
+
+        if (challenge === null) {
+            throw error;
+        }
+
+        const session = sessionIdentity(state);
+        const { accessToken, expiresAtEpochMs } = await confirmIdentity(challenge);
+        const outcome = await replaceAccessToken(state, context, { session, accessToken, expiresAtEpochMs });
+
+        if (outcome.kind === 'superseded') {
+            throw new Error('The session changed while the person confirmed who they are.');
+        }
+
+        if (outcome.kind === 'failed') {
+            throw outcome.error;
+        }
+
+        await api().post('payments', payment);
+    }
+}
+```
+
+`confirmIdentity` stands for the application's own confirmation, which sends its request after `session` is read and
+resolves the access token it issued.
 
 ### React Native
 
