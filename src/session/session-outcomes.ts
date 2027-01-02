@@ -10,7 +10,9 @@ import type { SessionTokens } from './session-tokens';
 
 /**
  * A session that needs a further step (such as a second factor) before it is
- * issued tokens.
+ * issued tokens. A gateway may extend it with details of its own; the session
+ * core hands an `interactionRequired` outcome's pending session back as the
+ * gateway returned it and never persists it.
  */
 export interface PendingAuthentication {
     /** The pending credential the further step is completed with. */
@@ -35,7 +37,7 @@ export type RefreshFailureKind = 'rejected' | 'retryable' | 'failed';
 /**
  * A gateway's answer to a sign-in.
  */
-export type LoginResult =
+export type LoginResult<P extends PendingAuthentication = PendingAuthentication> =
     | {
           /** The sign-in issued tokens. */
           readonly kind: 'authenticated';
@@ -48,13 +50,13 @@ export type LoginResult =
           readonly kind: 'interactionRequired';
 
           /** The pending session. */
-          readonly pending: PendingAuthentication;
+          readonly pending: P;
       };
 
 /**
  * A gateway's answer to a refresh.
  */
-export type RefreshResult =
+export type RefreshResult<P extends PendingAuthentication = PendingAuthentication> =
     | {
           /** The refresh issued tokens. */
           readonly kind: 'refreshed';
@@ -67,7 +69,7 @@ export type RefreshResult =
           readonly kind: 'interactionRequired';
 
           /** The pending session. */
-          readonly pending: PendingAuthentication;
+          readonly pending: P;
       }
     | {
           /** How the failure is treated. */
@@ -80,7 +82,7 @@ export type RefreshResult =
 /**
  * What a sign-in through the session core did.
  */
-export type LoginOutcome =
+export type LoginOutcome<P extends PendingAuthentication = PendingAuthentication> =
     | {
           /** The session is established, persisted, and its user loaded. */
           readonly kind: 'authenticated';
@@ -90,7 +92,7 @@ export type LoginOutcome =
           readonly kind: 'interactionRequired';
 
           /** The pending session. */
-          readonly pending: PendingAuthentication;
+          readonly pending: P;
       }
     | {
           /** Another session transition overtook this sign-in, whose session was discarded. */
@@ -113,7 +115,7 @@ export type LoginOutcome =
  *   was replaced or signed out meanwhile, by this context or by adopting
  *   another context's session, and the result discarded
  */
-export type RefreshOutcome =
+export type RefreshOutcome<P extends PendingAuthentication = PendingAuthentication> =
     | {
           /** The state still holds the session the refresh started on. */
           readonly kind: 'refreshed';
@@ -123,7 +125,7 @@ export type RefreshOutcome =
           readonly kind: 'interactionRequired';
 
           /** The pending session. */
-          readonly pending: PendingAuthentication;
+          readonly pending: P;
       }
     | {
           /** How the failure was treated. */
