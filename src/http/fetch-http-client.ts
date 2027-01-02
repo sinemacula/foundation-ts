@@ -52,9 +52,10 @@ export interface RetryBackoff {
 /**
  * Opt-in retry policy, applied only to GET requests. A {@link NetworkError}
  * (including a {@link TimeoutError}) or a 429, 502, 503 or 504 response is
- * retried. A Retry-After that parses is waited in place of the backoff, and one
- * longer than `maxRetryAfter` fails at once; a 429 without one is not retried.
- * A {@link CancelledError} or {@link MaintenanceError} never is.
+ * retried. A Retry-After that parses is waited in place of the backoff, even
+ * when the body then fails, and one longer than `maxRetryAfter` fails at once;
+ * a 429 without one is not retried. A {@link CancelledError} or
+ * {@link MaintenanceError} never is.
  */
 export interface FetchHttpClientRetryOptions {
     /** Number of retries attempted after the first try. Defaults to 2. */
@@ -162,13 +163,28 @@ interface SendRequest {
 }
 
 /**
+ * The status and headers of a response, which arrive before its body.
+ */
+interface ResponseHead {
+    /** The HTTP status code. */
+    readonly status: number;
+
+    /** The headers, keyed by lower-case name. */
+    readonly headers: Readonly<Record<string, string>>;
+}
+
+/**
  * Mutable record of one attempt: its most recently resolved request, read for
- * final-outcome error notification, and whether it spent the call's single
- * unauthorized-handler invocation.
+ * final-outcome error notification; the head its current exchange received,
+ * which still times a retry when the body then fails; and whether it spent the
+ * call's single unauthorized-handler invocation.
  */
 interface AttemptContext {
     /** The most recently resolved request, or null before dispatch. */
     request: HttpRequest | null;
+
+    /** The current exchange's status and headers, or null until they arrive. */
+    response: ResponseHead | null;
 
     /** Whether the unauthorized handler has been invoked. */
     unauthorizedHandled: boolean;
@@ -320,12 +336,12 @@ export class FetchHttpClient implements HttpClient {
      * @param attempt - zero-based attempt counter for this call
      */
     async #sendAttempt<T>(sendRequest: SendRequest, attempt: number): Promise<HttpResponse<T>> {
-        const context: AttemptContext = { request: null, unauthorizedHandled: false };
+        const context: AttemptContext = { request: null, response: null, unauthorizedHandled: false };
 
         try {
             return await this.#dispatchOnce<T>(sendRequest, context);
         } catch (error) {
-            const delay = sendRequest.idempotent ? retryDelay(this.#retry, error, attempt) : null;
+            const delay = sendRequest.idempotent ? retryDelay(this.#retry, error, context.response, attempt) : null;
 
             if (delay !== null) {
                 await this.#awaitRetry(delay, sendRequest, context.request);
@@ -393,7 +409,7 @@ export class FetchHttpClient implements HttpClient {
         context.request = request;
 
         try {
-            return await this.#exchange<T>(request, sendRequest);
+            return await this.#exchange<T>(request, sendRequest, context);
         } catch (error) {
             if (!(await this.#refreshedAfter(error, sendRequest, request, context))) {
                 throw error;
@@ -406,8 +422,16 @@ export class FetchHttpClient implements HttpClient {
     /**
      * Send the request and read its body under one abort scope, so the
      * configured timeout covers the body as well as the headers.
+     *
+     * @param context - records the status and headers once they arrive
      */
-    async #exchange<T>(request: HttpRequest, sendRequest: SendRequest): Promise<HttpResponse<T>> {
+    async #exchange<T>(
+        request: HttpRequest,
+        sendRequest: SendRequest,
+        context: AttemptContext,
+    ): Promise<HttpResponse<T>> {
+        context.response = null;
+
         throwIfCancelled(request, sendRequest.options?.signal);
 
         const scope = openAbortScope(this.#timeout, sendRequest.options?.signal);
@@ -415,6 +439,8 @@ export class FetchHttpClient implements HttpClient {
         try {
             const response = await this.#dispatch(request, scope);
             const headers = readHeaders(response);
+
+            context.response = { status: response.status, headers };
 
             if (!response.ok) {
                 const text = await this.#readBody(response, request, scope, read => read.text());
@@ -781,34 +807,49 @@ function resolveRetryPolicy(options: FetchHttpClientRetryOptions | undefined): R
 
 /**
  * Compute the wait before retrying a failed attempt while the budget lasts. A
- * Retry-After that parses on a 429, 502, 503 or 504 is waited exactly, unless
- * it exceeds the bound; otherwise a transport failure or a 502, 503 or 504
- * waits the backoff.
+ * Retry-After that parses on a 429, 502, 503 or 504 is waited exactly, even
+ * when the body then failed, unless it exceeds the bound; otherwise a transport
+ * failure or a 502, 503 or 504 waits the backoff.
  *
+ * @param received - the head the attempt received before a transport failure,
+ * or null when none arrived
  * @param attempt - zero-based index of the failed attempt
  * @returns the wait in milliseconds, or null when the failure is final
  */
-function retryDelay(policy: RetryPolicy, error: unknown, attempt: number): number | null {
+function retryDelay(
+    policy: RetryPolicy,
+    error: unknown,
+    received: ResponseHead | null,
+    attempt: number,
+): number | null {
     if (!(attempt < policy.attempts)) {
         return null;
     }
 
-    if (error instanceof NetworkError) {
-        return clampTimerDelay(policy.backoff.delayFor(attempt));
-    }
-
-    if (!(error instanceof HttpError) || error instanceof MaintenanceError || !RETRY_AFTER_STATUSES.has(error.status)) {
-        return null;
-    }
-
-    const value = error.headers['retry-after'];
-    const requested = value === undefined ? null : parseRetryAfter(value, policy.now?.());
+    const transport = error instanceof NetworkError;
+    const refused = error instanceof HttpError && !(error instanceof MaintenanceError) ? error : null;
+    const head = transport ? received : refused;
+    const requested = head === null ? null : requestedWait(policy, head);
 
     if (requested !== null) {
         return requested <= policy.maxRetryAfter ? requested : null;
     }
 
-    return TRANSIENT_STATUSES.has(error.status) ? clampTimerDelay(policy.backoff.delayFor(attempt)) : null;
+    return transport || (refused !== null && TRANSIENT_STATUSES.has(refused.status))
+        ? clampTimerDelay(policy.backoff.delayFor(attempt))
+        : null;
+}
+
+/**
+ * Read the wait a Retry-After asks for on a status that honours one.
+ *
+ * @returns the wait in milliseconds, or null when the status honours none or
+ * the value is absent or malformed
+ */
+function requestedWait(policy: RetryPolicy, { status, headers }: ResponseHead): number | null {
+    const value = RETRY_AFTER_STATUSES.has(status) ? headers['retry-after'] : undefined;
+
+    return value === undefined ? null : parseRetryAfter(value, policy.now?.());
 }
 
 /**

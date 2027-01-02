@@ -54,6 +54,37 @@ function scripted(...responses: readonly Scripted[]): FetchStub {
 }
 
 /**
+ * Build a fetch stub answering its first call with the given response and the
+ * next with JSON.
+ */
+function recoveringAfter(first: (init?: RequestInit) => Response): FetchStub {
+    return vi
+        .fn<(...args: FetchArgs) => Promise<Response>>()
+        .mockImplementationOnce(async (_input, init) => first(init))
+        .mockImplementationOnce(async () => Response.json(RECOVERED));
+}
+
+/**
+ * Build a response whose body stream the given start function drives.
+ */
+function streamed(
+    status: number,
+    headers: Readonly<Record<string, string>>,
+    start: (controller: ReadableStreamDefaultController<Uint8Array>) => void,
+): Response {
+    return new Response(new ReadableStream<Uint8Array>({ start }), { status, headers });
+}
+
+/**
+ * Build a response whose body fails at once, as on a connection reset.
+ */
+function resetBody(status: number, headers: Readonly<Record<string, string>> = {}): Response {
+    return streamed(status, headers, controller => {
+        controller.error(new TypeError('terminated'));
+    });
+}
+
+/**
  * Build a retrying client against the stub, its backoff a spy waiting 10 ms.
  */
 function makeClient(
@@ -414,6 +445,82 @@ describe('FetchHttpClient - Retry-After', () => {
         });
     });
 
+    describe('a body that fails after the status and headers arrive', () => {
+        it('waits the Retry-After of a 503 whose body is reset, in place of the backoff', async () => {
+            const fetchFn = recoveringAfter(() => resetBody(503, { 'retry-after': '3' }));
+            const delayFor = vi.fn(() => 10);
+            const client = makeClient(fetchFn, { backoff: { delayFor } });
+
+            const pending = client.get('/items');
+
+            await vi.advanceTimersByTimeAsync(2_999);
+            expect(fetchFn).toHaveBeenCalledOnce();
+
+            await vi.advanceTimersByTimeAsync(1);
+
+            await expect(pending).resolves.toStrictEqual(RECOVERED);
+            expect(delayFor).not.toHaveBeenCalled();
+        });
+
+        it('waits the Retry-After of a 429 whose body outlasts the timeout', async () => {
+            const fetchFn = recoveringAfter(init =>
+                streamed(429, { 'retry-after': '2' }, controller => {
+                    init?.signal?.addEventListener('abort', () => {
+                        controller.error(init.signal?.reason);
+                    });
+                }),
+            );
+            const delayFor = vi.fn(() => 10);
+            const client = makeClient(fetchFn, { backoff: { delayFor } }, { timeout: 1_000 });
+
+            const pending = client.get('/items');
+
+            await vi.advanceTimersByTimeAsync(2_999);
+            expect(fetchFn).toHaveBeenCalledOnce();
+
+            await vi.advanceTimersByTimeAsync(1);
+
+            await expect(pending).resolves.toStrictEqual(RECOVERED);
+            expect(delayFor).not.toHaveBeenCalled();
+        });
+
+        it('fails at once with the transport error, reported once, when the Retry-After exceeds the bound', async () => {
+            const fetchFn = recoveringAfter(() => resetBody(503, { 'retry-after': '31' }));
+            const delayFor = vi.fn(() => 10);
+            const onResponseError = vi.fn<ResponseErrorHandler>();
+            const client = makeClient(fetchFn, { backoff: { delayFor } }, { onResponseError });
+
+            const error = await rejectionOf(client.get('/items'), NetworkError);
+
+            expect(error.message).toBe('GET https://api.example.com/items failed while reading the response body.');
+            expect(fetchFn).toHaveBeenCalledOnce();
+            expect(onResponseError).toHaveBeenCalledExactlyOnceWith(error, expect.objectContaining({ method: 'GET' }));
+            expect(delayFor).not.toHaveBeenCalled();
+            expect(vi.getTimerCount()).toBe(0);
+        });
+
+        it.each([
+            ['a 429 without a Retry-After', 429, {}],
+            ['a 429 with a malformed Retry-After', 429, { 'retry-after': 'soon' }],
+            ['a 500 with a Retry-After', 500, { 'retry-after': '3' }],
+            ['a 200 with a Retry-After', 200, { 'retry-after': '3' }],
+        ])('waits the backoff after the body of %s is reset', async (_case, status, headers) => {
+            const fetchFn = recoveringAfter(() => resetBody(status, headers));
+            const delayFor = vi.fn(() => 10);
+            const client = makeClient(fetchFn, { backoff: { delayFor } });
+
+            const pending = client.get('/items');
+
+            await vi.advanceTimersByTimeAsync(9);
+            expect(fetchFn).toHaveBeenCalledOnce();
+
+            await vi.advanceTimersByTimeAsync(1);
+
+            await expect(pending).resolves.toStrictEqual(RECOVERED);
+            expect(delayFor).toHaveBeenCalledExactlyOnceWith(0);
+        });
+    });
+
     describe('cancellation', () => {
         it('rejects at once, unreported, when the caller aborts during the wait', async () => {
             const caller = new AbortController();
@@ -631,14 +738,7 @@ describe('FetchHttpClient - Retry-After', () => {
 
         it('observes a body failure after a Retry-After retry as reachable, then unreachable', async () => {
             const fetchFn = scripted([429, { 'retry-after': '1' }]).mockResolvedValueOnce(
-                new Response(
-                    new ReadableStream<Uint8Array>({
-                        start: controller => {
-                            controller.error(new TypeError('terminated'));
-                        },
-                    }),
-                    { status: 200, headers: { 'content-type': 'application/json' } },
-                ),
+                resetBody(200, { 'content-type': 'application/json' }),
             );
             const onTransport = vi.fn();
             const client = makeClient(fetchFn, { attempts: 1 }, { onTransport });
