@@ -684,6 +684,14 @@ export interface ModuleHttpContributions {
 }
 ```
 
+## dist/http/retry-after.d.ts
+
+Exported as `@sinemacula/foundation/http/retry-after`.
+
+```ts
+export declare function parseRetryAfter(value: string | null | undefined, now?: number): number | null;
+```
+
 ## dist/http/token-refresh-coordinator.d.ts
 
 Exported as `@sinemacula/foundation/http/token-refresh-coordinator`.
