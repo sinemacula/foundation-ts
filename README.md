@@ -141,8 +141,12 @@ const query = ApiQuery.create()
   is not a positive integer throw a `QueryError`.
 - `ResourceClient` percent-encodes each `/`-separated id segment and rejects an id with an empty, `.` or `..` segment
   before sending a request.
-- `ResourceClient.list` returns the mapped `items`, `meta` (`{ mode: 'length-aware', total, count, hasMore }`,
-  `{ mode: 'cursor', hasMore }`, or `null`), the pagination `links`, and `nextCursor` / `prevCursor` read from them.
+- `ResourceClient.list` returns the mapped `items`, `meta`
+  (`{ mode: 'length-aware', total, totalCapped, count, hasMore }`, `{ mode: 'cursor', hasMore }`, or `null`), the
+  pagination `links`, and `nextCursor` / `prevCursor` read from them.
+- `totalCapped` is true when more items match than `total` reports: offset pages stop at the toolkit's offset cap, so
+  show `total` as a lower bound, such as `10,000+`, and page the whole set with `useCursorPagination()` and
+  `cursor(nextCursor)`. An omitted `total_capped` reads as false for older servers; a non-boolean one makes `meta` null.
 
 The toolkit enforces cost caps server-side and answers a request over one with a 422. The defaults are: `limit` 100,
 3 order keys, 5 aggregates, an offset of 500000 rows, 500 `$in` items, 100 filter nodes, a filter depth of 3, and
