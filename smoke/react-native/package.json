@@ -8,9 +8,13 @@
         "@react-native/jest-preset": "^0.89.0",
         "@react-native/metro-config": "^0.89.0",
         "@types/react": "^19.3.0",
-        "jest": "^29.7.0",
+        "jest": "^30.0.0",
         "react": "^19.3.1",
         "react-native": "^0.89.0",
         "whatwg-fetch": "^3.6.20"
+    },
+    "overrides": {
+        "glob@>=10": "^15.0.14",
+        "minimatch@>=7": "^11.0.8"
     }
 }
