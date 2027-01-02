@@ -5,7 +5,7 @@
  * @copyright   2026 Sine Macula Limited
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, expectTypeOf, it } from 'vitest';
 
 import { HttpError, NetworkError } from '../http/http-error';
 import { InProcessSessionLock } from './in-process-session-lock';
@@ -23,7 +23,13 @@ import {
 } from './session-core';
 import { SessionError } from './session-error';
 import type { SessionLock } from './session-lock';
-import type { LoginResult, RefreshResult } from './session-outcomes';
+import type {
+    LoginOutcome,
+    LoginResult,
+    PendingAuthentication,
+    RefreshOutcome,
+    RefreshResult,
+} from './session-outcomes';
 import type {
     PersistedSession,
     SessionClearResult,
@@ -105,11 +111,19 @@ interface AdminUser extends SessionUser {
     readonly role: string;
 }
 
+/** A pending sign-in that names the second factors on offer. */
+interface ChallengePending extends PendingAuthentication {
+    /** The second factors the account can complete the sign-in with. */
+    readonly factors: readonly string[];
+}
+
 /**
  * An in-memory {@link SessionApi} fake that records every call and replays
  * queued outcomes in order.
  */
-class FakeSessionApi<C = PasswordCredentials> implements SessionApi<SessionUser, C> {
+class FakeSessionApi<C = PasswordCredentials, P extends PendingAuthentication = PendingAuthentication>
+    implements SessionApi<SessionUser, C, P>
+{
     /** The calls made, by method name. */
     readonly calls: string[] = [];
 
@@ -123,10 +137,10 @@ class FakeSessionApi<C = PasswordCredentials> implements SessionApi<SessionUser,
     readonly logoutCalls: SessionTokens[] = [];
 
     /** The queued login outcomes. */
-    readonly logins: Array<Queued<LoginResult>> = [];
+    readonly logins: Array<Queued<LoginResult<P>>> = [];
 
     /** The queued refresh outcomes. */
-    readonly refreshes: Array<Queued<RefreshResult>> = [];
+    readonly refreshes: Array<Queued<RefreshResult<P>>> = [];
 
     /** The queued user outcomes. */
     readonly users: Array<Queued<SessionUser>> = [];
@@ -137,7 +151,7 @@ class FakeSessionApi<C = PasswordCredentials> implements SessionApi<SessionUser,
     /**
      * Record a login.
      */
-    login(credentials: C, device: SessionDevice, refreshToken: string | null): Promise<LoginResult> {
+    login(credentials: C, device: SessionDevice, refreshToken: string | null): Promise<LoginResult<P>> {
         this.calls.push('login');
         this.loginCalls.push({ credentials, device, refreshToken });
 
@@ -147,7 +161,7 @@ class FakeSessionApi<C = PasswordCredentials> implements SessionApi<SessionUser,
     /**
      * Record a refresh.
      */
-    refresh(refreshToken: string | null): Promise<RefreshResult> {
+    refresh(refreshToken: string | null): Promise<RefreshResult<P>> {
         this.calls.push('refresh');
         this.refreshCalls.push(refreshToken);
 
@@ -332,6 +346,7 @@ const MISSING_COOKIE = {
     reason: 'missingCookie',
 } as const;
 const PENDING = { credential: 'pending', requires: ['mfa'] };
+const CHALLENGE: ChallengePending = { credential: 'challenge', requires: ['mfa'], factors: ['totp', 'sms'] };
 
 /**
  * Build a token set.
@@ -368,10 +383,10 @@ interface Fixture<C = PasswordCredentials> {
  * Build a context whose sign-ins take the lineages `lineage-1`, `lineage-2` and
  * so on.
  */
-function contextOver<C>(
-    api: SessionApi<SessionUser, C>,
+function contextOver<C, P extends PendingAuthentication>(
+    api: SessionApi<SessionUser, C, P>,
     persistence: SessionPersistence,
-): SessionCoreContext<SessionUser, C> {
+): SessionCoreContext<SessionUser, C, P> {
     let sequence = 0;
 
     return {
@@ -814,6 +829,22 @@ describe('loginWithCredentials', () => {
         });
 
         expect(api.calls).toStrictEqual(['login']);
+        expect(persistence.operations).toStrictEqual([]);
+        expect(state).toStrictEqual(createInitialSessionState());
+    });
+
+    it("hands back a gateway's pending details unchanged, persisting nothing", async () => {
+        const state = createInitialSessionState();
+        const api = new FakeSessionApi<PasswordCredentials, ChallengePending>();
+        const persistence = new FakePersistence();
+        api.logins.push({ kind: 'interactionRequired', pending: CHALLENGE });
+
+        const outcome = await loginWithCredentials(state, contextOver(api, persistence), CREDENTIALS);
+        const pending = outcome.kind === 'interactionRequired' ? outcome.pending : null;
+
+        expect(outcome).toStrictEqual({ kind: 'interactionRequired', pending: CHALLENGE });
+        expect(pending).toBe(CHALLENGE);
+        expect(pending?.factors).toStrictEqual(['totp', 'sms']);
         expect(persistence.operations).toStrictEqual([]);
         expect(state).toStrictEqual(createInitialSessionState());
     });
@@ -1650,6 +1681,25 @@ describe('refreshSession', () => {
         expect(persistence.operations).toStrictEqual(['load', 'clear@1', 'save@2:access-b']);
     });
 
+    it("hands back a gateway's pending details on a return to pending, clearing the session", async () => {
+        const state = createInitialSessionState();
+        const api = new FakeSessionApi<PasswordCredentials, ChallengePending>();
+        const persistence = new FakePersistence();
+        const context = contextOver(api, persistence);
+        persistence.snapshot = { revision: 1, session: persisted('a') };
+        await hydrateSession(state, context);
+        api.refreshes.push({ kind: 'interactionRequired', pending: CHALLENGE });
+
+        const outcome = await refreshSession(state, context);
+        const pending = outcome.kind === 'interactionRequired' ? outcome.pending : null;
+
+        expect(outcome).toStrictEqual({ kind: 'interactionRequired', pending: CHALLENGE });
+        expect(pending).toBe(CHALLENGE);
+        expect(pending?.factors).toStrictEqual(['totp', 'sms']);
+        expect(state).toStrictEqual(createInitialSessionState());
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: null });
+    });
+
     it.each([
         ['another sign-in', REJECTED, tokens('b'), OTHER, { kind: 'superseded' }, null],
         ['a rotation', REJECTED, tokens('b'), HELD, { kind: 'refreshed' }, ALICE],
@@ -2365,5 +2415,94 @@ describe('type contract', () => {
         ];
 
         expect(transitions).toBeTypeOf('function');
+    });
+
+    it("infers a detailed gateway's pending details", () => {
+        const state = createInitialSessionState();
+        const context = contextOver(new FakeSessionApi<PasswordCredentials, ChallengePending>(), new FakePersistence());
+
+        /** Never run: only type-checked. */
+        const login = () => loginWithCredentials(state, context, CREDENTIALS);
+
+        /** Never run: only type-checked. */
+        const refresh = () => refreshSession(state, context);
+
+        expectTypeOf(login).returns.resolves.toEqualTypeOf<LoginOutcome<ChallengePending>>();
+        expectTypeOf(refresh).returns.resolves.toEqualTypeOf<RefreshOutcome<ChallengePending>>();
+    });
+
+    it('infers the pending details of a gateway given no type', () => {
+        const api = {
+            login: () =>
+                Promise.resolve({
+                    kind: 'interactionRequired' as const,
+                    pending: { credential: 'challenge', requires: ['mfa'], factors: ['totp'] },
+                }),
+            refresh: () => Promise.resolve({ kind: 'rejected' as const, error: null }),
+            logout: () => Promise.resolve(),
+            currentUser: () => Promise.resolve(ALICE),
+        };
+        const context = { ...fixture().context, api };
+
+        /** Never run: only type-checked. */
+        const login = () => loginWithCredentials(createInitialSessionState(), context, CREDENTIALS);
+
+        expectTypeOf(login)
+            .returns.resolves.extract<Record<'kind', 'interactionRequired'>>()
+            .toHaveProperty('pending')
+            .toHaveProperty('factors')
+            .toEqualTypeOf<string[]>();
+    });
+
+    it('keeps the base pending session by default and under explicit user and credential types', () => {
+        const state = createInitialSessionState();
+        const { context } = fixture();
+        const detailed = contextOver(
+            new FakeSessionApi<PasswordCredentials, ChallengePending>(),
+            new FakePersistence(),
+        );
+
+        /** Never run: only type-checked. */
+        const login = () => loginWithCredentials(state, context, CREDENTIALS);
+
+        /** Never run: only type-checked. */
+        const refresh = () => refreshSession(state, context);
+
+        /** Never run: only type-checked. */
+        const explicitLogin = () =>
+            loginWithCredentials<SessionUser, PasswordCredentials>(state, detailed, CREDENTIALS);
+
+        /** Never run: only type-checked. */
+        const explicitRefresh = () => refreshSession<SessionUser, PasswordCredentials>(state, detailed);
+
+        expectTypeOf(login).returns.resolves.toEqualTypeOf<LoginOutcome<PendingAuthentication>>();
+        expectTypeOf(refresh).returns.resolves.toEqualTypeOf<RefreshOutcome<PendingAuthentication>>();
+        expectTypeOf(explicitLogin).returns.resolves.toEqualTypeOf<LoginOutcome>();
+        expectTypeOf(explicitRefresh).returns.resolves.toEqualTypeOf<RefreshOutcome>();
+    });
+
+    it('accepts a detailed gateway wherever the base is expected, never the reverse', () => {
+        const state = createInitialSessionState();
+        const context = contextOver(new FakeSessionApi<PasswordCredentials, ChallengePending>(), new FakePersistence());
+
+        /** Never run: only type-checked. */
+        const transitions = (): unknown => [
+            hydrateSession(state, context),
+            logoutSession(state, context),
+            clearSession(state, context),
+            rehydrateSessionUser(state, context),
+        ];
+
+        expectTypeOf<SessionApi<SessionUser, PasswordCredentials, ChallengePending>>().toExtend<SessionApi>();
+        expectTypeOf<
+            SessionCoreContext<SessionUser, PasswordCredentials, ChallengePending>
+        >().toExtend<SessionCoreContext>();
+        expectTypeOf<SessionApi>().not.toExtend<SessionApi<SessionUser, PasswordCredentials, ChallengePending>>();
+        expect(transitions).toBeTypeOf('function');
+    });
+
+    it('refuses pending details that do not extend the base pending session', () => {
+        // @ts-expect-error a pending session carries its credential and what it still requires
+        expectTypeOf<SessionApi<SessionUser, PasswordCredentials, Record<'factors', readonly string[]>>>().toBeObject();
     });
 });
