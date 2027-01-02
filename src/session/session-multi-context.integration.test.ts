@@ -1088,4 +1088,101 @@ describe('contexts sharing a persisted session', () => {
             },
         );
     });
+
+    describe('when one context replaces its access token over a rotation another could not persist', () => {
+        /**
+         * Sign two contexts in, leave A's rotation unsaved, then let B persist
+         * an access token with the refresh token that rotation replaced.
+         */
+        async function replacedOver(built: World): Promise<readonly [Tab, Tab]> {
+            const [a, b] = await twoSignedIn(built);
+            built.storage.failures = 1;
+
+            await expect(refreshSession(a.state, a.context)).resolves.toHaveProperty('kind', 'failed');
+            await expect(stepUp(built, b)).resolves.toStrictEqual({ kind: 'replaced' });
+
+            return [a, b];
+        }
+
+        /**
+         * Bring a context in line with the persisted session.
+         */
+        function hydrate(_built: World, tab: Tab): Promise<void> {
+            return hydrateSession(tab.state, tab.context);
+        }
+
+        /**
+         * Replace a context's access token with one the server issues for it.
+         */
+        function stepUp(built: World, tab: Tab): Promise<unknown> {
+            const issued = built.server.stepUp(tab.state.accessToken);
+
+            return replaceAccessToken(tab.state, tab.context, { session: sessionIdentity(tab.state), ...issued });
+        }
+
+        /**
+         * Read the refresh tokens every refresh and switch presented.
+         */
+        function presented(server: FakeAuthServer): Array<string | null> {
+            return server.requests
+                .filter(request => request.operation === 'refresh' || request.operation === 'switch')
+                .map(request => request.refreshToken);
+        }
+
+        it.each<[string, (built: World, a: Tab) => Promise<unknown>, Omit<FakeAuthServerOptions, 'now'>, number]>([
+            ['with no grace window', () => Promise.resolve(), { graceMs: 0 }, 0],
+            ['after the grace window', () => Promise.resolve(), {}, 31_000],
+            ['once it hydrated, with no grace window', hydrate, { graceMs: 0 }, 0],
+            ['once it hydrated, after the grace window', hydrate, {}, 31_000],
+            ['once it replaced its own access token, with no grace window', stepUp, { graceMs: 0 }, 0],
+            ['once it replaced its own access token, after the grace window', stepUp, {}, 31_000],
+        ])(
+            'keep the rotation and the session when the rotating context refreshes %s',
+            async (_label, first, options, wait) => {
+                const built = world(options);
+                const [a, b] = await replacedOver(built);
+
+                await first(built, a);
+                built.advance(wait);
+
+                await expect(refreshSession(a.state, a.context)).resolves.toStrictEqual({ kind: 'refreshed' });
+                await hydrateSession(b.state, b.context);
+
+                expect(b.state).toStrictEqual(a.state);
+
+                await expect(refreshSession(b.state, b.context)).resolves.toStrictEqual({ kind: 'refreshed' });
+                expect(built.server.session('s1')?.revoked).toBeNull();
+                expect(new Set(presented(built.server)).size).toBe(presented(built.server).length);
+            },
+        );
+
+        it.each([
+            ['with no grace window', { graceMs: 0 }, 0],
+            ['after the grace window', {}, 31_000],
+        ])('keep the rotation and the session when the rotating context switches %s', async (_label, options, wait) => {
+            const built = world(options);
+            const [a, b] = await replacedOver(built);
+
+            built.advance(wait);
+
+            await expect(switchSession(a.state, a.context, 'north')).resolves.toStrictEqual({ kind: 'switched' });
+            await hydrateSession(b.state, b.context);
+
+            expect(b.state).toStrictEqual({ ...a.state, user: null });
+            expect(built.server.sessions().map(session => session.revoked)).toStrictEqual([null]);
+            expect(new Set(presented(built.server)).size).toBe(presented(built.server).length);
+        });
+
+        it('let the rotating context take the access token persisted over it in cookie transport', async () => {
+            const built = world({ transport: 'cookie' });
+            const [a, b] = await replacedOver(built);
+
+            await hydrateSession(a.state, a.context);
+
+            expect(a.state).toStrictEqual(b.state);
+
+            await expect(refreshSession(a.state, a.context)).resolves.toStrictEqual({ kind: 'refreshed' });
+            expect(built.server.session('s1')?.revoked).toBeNull();
+        });
+    });
 });

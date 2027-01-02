@@ -3,9 +3,8 @@
  * persistence and one authentication server, with every request and storage
  * effect run in a generated order, hydrating when the steps say or on each
  * other's writes, and bearer tokens that never expire or expire at each clock
- * step. Storage fails only on the first save of some step-up tokens, and the
- * other writer only clears, so rotations that could not be persisted and store
- * resets are left to the unit tests.
+ * step. Storage fails on the first save of some step-up tokens and rotations,
+ * and the other writer only clears, so store resets are left to the unit tests.
  *
  * @author      Ben Carey <bdmc@sinemacula.co.uk>
  * @copyright   2026 Sine Macula Limited
@@ -43,6 +42,7 @@ import type {
 import type { SessionState } from './session-state';
 import type { SessionTokens } from './session-tokens';
 import type { SessionUser } from './session-user';
+import type { FakeAuthOperation } from './test-support/fake-auth-server';
 import { FakeAuthServer } from './test-support/fake-auth-server';
 
 /** A context of the two. */
@@ -60,6 +60,7 @@ type Operation =
     | 'refresh'
     | 'stepUp'
     | 'unsavedStepUp'
+    | 'unsavedRefresh'
     | 'logout'
     | 'clear'
     | 'rehydrate'
@@ -106,6 +107,21 @@ interface WorldOptions {
     /** Whether each bearer token expires at the next clock step, so a sign-out is judged by its refresh token. */
     readonly expiring?: boolean;
 }
+
+/** A pair whose save failed, as its context may still hold it. */
+interface FailedPair {
+    /** The lineage it was to be saved under. */
+    readonly lineage: string;
+
+    /** Its tokens. */
+    readonly tokens: SessionTokens;
+
+    /** The refresh token the rotation it carries replaced, or null. */
+    readonly replaced: string | null;
+}
+
+/** A context's gateway over the server. */
+type FakeApi = ReturnType<FakeAuthServer['api']>;
 
 /** One context's state and the context its transitions run with. */
 interface Party {
@@ -174,8 +190,26 @@ class World {
     /** The access tokens whose next save fails. */
     readonly #failing = new Set<string>();
 
-    /** The access tokens whose save failed. */
-    readonly #unsaved = new Set<string>();
+    /** The contexts whose next answered refresh fails to save. */
+    readonly #failingRefreshes = new Set<Who>();
+
+    /** The refresh token each rotation whose save fails replaced, or null, by its access token. */
+    readonly #rotations = new Map<string, string | null>();
+
+    /** The refresh tokens the server replaced with another in answering each context. */
+    readonly #replaced: Readonly<Record<Who, Set<string>>> = { a: new Set(), b: new Set() };
+
+    /** Each context's last pair whose save failed, until a write that lands supersedes it. */
+    readonly #failed = new Map<string, FailedPair>();
+
+    /** The server sessions a rotation of which failed to save. */
+    readonly #unsavedSessions = new Set<string>();
+
+    /** The server sessions judged revoked for reuse. */
+    readonly #judged = new Set<string>();
+
+    /** Every refresh token presented that the server replaced for its context, and every session revoked for reuse without excuse, as they happened. */
+    readonly #violations: string[] = [];
 
     /** The clock. */
     #now = 0;
@@ -256,6 +290,10 @@ class World {
             case 'refresh':
                 this.#start(refreshSession(state, context));
                 break;
+            case 'unsavedRefresh':
+                this.#failingRefreshes.add(who);
+                this.#start(refreshSession(state, context));
+                break;
             case 'logout':
                 this.#start(logoutSession(state, context));
                 break;
@@ -304,7 +342,10 @@ class World {
      * Assert what holds once the world has settled: revisions only grow, every
      * context holds the stored session, none after an ending sign-out or clear,
      * users and tokens belong to their sessions, every refresh token is
-     * current, no session was revoked for reuse, and no transition rejected.
+     * current, no context presented a refresh token the server replaced for it,
+     * no session was revoked for reuse unless a rotation of it had failed to
+     * save or a sign-out presented its token once a switch of it lost its
+     * answer, and no transition rejected.
      */
     async expectSettled(last: Ending | null): Promise<void> {
         const stored = await this.stored();
@@ -324,21 +365,28 @@ class World {
         this.expectUsersOwnTheirSessions();
         this.expectTokensShareTheirSession();
         this.expectRefreshTokensCurrent();
-        expect(this.server.sessions().filter(session => session.revoked === 'rotation_reuse')).toStrictEqual([]);
+        this.#judge(null);
+        expect(this.#violations).toStrictEqual([]);
         expect(this.failures).toStrictEqual([]);
     }
 
     /**
-     * Assert every context holds the stored refresh token, and the stored
-     * access token or one whose save failed.
+     * Assert every context holds the stored pair, or the last pair it failed to
+     * save while no write that landed has superseded it.
      */
     async expectConverged(): Promise<void> {
         const stored = await this.stored();
         const tokens = stored.session?.tokens ?? null;
 
-        for (const { state } of Object.values(this.parties)) {
-            expect(state.refreshToken).toBe(tokens?.refreshToken ?? null);
-            expect([tokens?.accessToken ?? null, ...this.#unsaved]).toContain(state.accessToken);
+        for (const [who, { state }] of Object.entries(this.parties)) {
+            const failed = this.#failed.get(who)?.tokens;
+            const pairs = [[tokens?.accessToken ?? null, tokens?.refreshToken ?? null]];
+
+            if (failed !== undefined) {
+                pairs.push([failed.accessToken, failed.refreshToken]);
+            }
+
+            expect(pairs).toContainEqual([state.accessToken, state.refreshToken]);
         }
     }
 
@@ -450,7 +498,7 @@ class World {
         return {
             state,
             context: {
-                api,
+                api: this.#observed(who, api),
                 persistence: this.#scheduled(who),
                 device: () => ({ uuid: who, os: 'iOS' }),
                 createLineage,
@@ -466,8 +514,8 @@ class World {
         const persistence = this.#persistence;
         const scheduled: SessionPersistence = {
             load: () => this.#turn(`${who} load`).then(() => persistence.load()),
-            saveIf: (expected, session) => this.#turn(`${who} save`).then(() => this.#save(expected, session)),
-            clearIf: expected => this.#turn(`${who} clear`).then(() => persistence.clearIf(expected)),
+            saveIf: (expected, session) => this.#turn(`${who} save`).then(() => this.#save(who, expected, session)),
+            clearIf: expected => this.#turn(`${who} clear`).then(() => this.#clear(who, expected)),
         };
 
         if (!this.#notified) {
@@ -485,16 +533,179 @@ class World {
      * Save to the shared persistence, unless this is the save of an access
      * token whose next save fails.
      */
-    #save(expected: SessionVersion, session: PersistedSession): Promise<SessionSaveResult> {
-        const { accessToken } = session.tokens;
+    async #save(writer: string, expected: SessionVersion, session: PersistedSession): Promise<SessionSaveResult> {
+        if (this.#failing.delete(session.tokens.accessToken)) {
+            this.#fail(writer, session);
 
-        if (this.#failing.delete(accessToken)) {
-            this.#unsaved.add(accessToken);
-
-            return Promise.reject(new Error('quota'));
+            throw new Error('quota');
         }
 
-        return this.#persistence.saveIf(expected, session);
+        const result = await this.#persistence.saveIf(expected, session);
+
+        if (result.status === 'saved') {
+            this.#landed(writer, session);
+        }
+
+        return result;
+    }
+
+    /**
+     * Clear the shared persistence.
+     */
+    async #clear(writer: string, expected: SessionVersion): Promise<SessionClearResult> {
+        const result = await this.#persistence.clearIf(expected);
+
+        if (result.status === 'cleared') {
+            this.#landed(writer, null);
+        }
+
+        return result;
+    }
+
+    /**
+     * Record a pair whose save failed as the one its context may still hold: a
+     * rotation with the refresh token it replaced, whose session reuse may then
+     * revoke, or an access token over the last such pair with what that
+     * replaced.
+     */
+    #fail(writer: string, { lineage, tokens }: PersistedSession): void {
+        const previous = this.#failed.get(writer);
+        const rotation = this.#rotations.get(tokens.accessToken);
+        const issuer = this.server.issuerOf(tokens.accessToken);
+        let replaced: string | null = null;
+
+        if (rotation !== undefined) {
+            replaced = rotation;
+        } else if (previous?.lineage === lineage && previous.tokens.refreshToken === tokens.refreshToken) {
+            replaced = previous.replaced;
+        }
+
+        if (rotation !== undefined && issuer !== undefined) {
+            this.#unsavedSessions.add(issuer.id);
+        }
+
+        this.#failed.set(writer, { lineage, tokens, replaced });
+    }
+
+    /**
+     * Retire each failed pair a write that landed supersedes: the writer's own,
+     * and any other unless the write is of its lineage and carries the refresh
+     * token its rotation replaced.
+     */
+    #landed(writer: string, session: PersistedSession | null): void {
+        for (const [who, pair] of this.#failed) {
+            if (
+                who === writer ||
+                session?.lineage !== pair.lineage ||
+                pair.replaced === null ||
+                session.tokens.refreshToken !== pair.replaced
+            ) {
+                this.#failed.delete(who);
+            }
+        }
+    }
+
+    /**
+     * Wrap a context's gateway so each refresh token it presents is checked
+     * against those the server replaced for it, each one the server replaces is
+     * recorded, and reuse is judged once each request settles.
+     */
+    #observed(who: Who, api: FakeApi): FakeApi {
+        const send = api.switch?.bind(api);
+
+        if (send === undefined) {
+            throw new Error('Expected a gateway that switches.');
+        }
+
+        return {
+            ...api,
+            login: (credentials, device, refreshToken) =>
+                this.#present(who, 'login', refreshToken, () => api.login(credentials, device, refreshToken)),
+            refresh: async refreshToken => {
+                const result = await this.#present(who, 'refresh', refreshToken, () => api.refresh(refreshToken));
+
+                if (result.kind === 'refreshed') {
+                    this.#answered(who, refreshToken, result.tokens);
+                }
+
+                return result;
+            },
+            switch: async (destination, refreshToken) => {
+                const result = await this.#present(who, 'switch', refreshToken, () => send(destination, refreshToken));
+
+                if (result.kind === 'switched') {
+                    this.#replace(who, refreshToken, result.tokens.refreshToken);
+                }
+
+                return result;
+            },
+            logout: tokens => this.#present(who, 'logout', tokens.refreshToken, () => api.logout(tokens)),
+        };
+    }
+
+    /**
+     * Send a request, recording a violation when it presents a refresh token
+     * the server replaced for the context, then judge reuse once it settles.
+     */
+    async #present<T>(
+        who: Who,
+        operation: FakeAuthOperation,
+        refreshToken: string | null,
+        send: () => Promise<T>,
+    ): Promise<T> {
+        if (refreshToken !== null && this.#replaced[who].has(refreshToken)) {
+            this.#violations.push(`${who} ${operation} presented ${refreshToken}`);
+        }
+
+        try {
+            return await send();
+        } finally {
+            this.#judge(operation);
+        }
+    }
+
+    /**
+     * Record what a refresh was answered with: the refresh token it replaced,
+     * and the rotation when the context's next answered refresh fails to save.
+     */
+    #answered(who: Who, presented: string | null, tokens: SessionTokens): void {
+        this.#replace(who, presented, tokens.refreshToken);
+
+        if (this.#failingRefreshes.delete(who)) {
+            this.#failing.add(tokens.accessToken);
+            this.#rotations.set(tokens.accessToken, presented === tokens.refreshToken ? null : presented);
+        }
+    }
+
+    /**
+     * Record a refresh token the server answered a context with another in
+     * place of.
+     */
+    #replace(who: Who, presented: string | null, refreshToken: string | null): void {
+        if (presented !== null && presented !== refreshToken) {
+            this.#replaced[who].add(presented);
+        }
+    }
+
+    /**
+     * Record a violation for each session newly revoked for reuse, unless a
+     * rotation of it had already failed to save, or a sign-out revoked it once
+     * a switch of it lost its answer. Every request presenting a refresh token
+     * holds the shared exchange lock, so the request judged is the one that
+     * revoked it.
+     *
+     * @param operation - the request that settled, or null when none did
+     */
+    #judge(operation: FakeAuthOperation | null): void {
+        for (const { id, principal, revoked } of this.server.sessions()) {
+            if (revoked === 'rotation_reuse' && !this.#judged.has(id)) {
+                this.#judged.add(id);
+
+                if (!this.#unsavedSessions.has(id) && (operation !== 'logout' || principal !== 'lost')) {
+                    this.#violations.push(`${id} revoked for reuse`);
+                }
+            }
+        }
     }
 
     /**
@@ -582,6 +793,8 @@ const OPERATIONS: readonly Operation[] = [
 ];
 
 const UNPERSISTED_OPERATIONS: readonly Operation[] = [...OPERATIONS, ...repeat('unsavedStepUp', 2)];
+
+const UNSAVED_ROTATION_OPERATIONS: readonly Operation[] = [...UNPERSISTED_OPERATIONS, ...repeat('unsavedRefresh', 2)];
 
 /**
  * Generate steps drawing each transition from the given operations.
@@ -690,6 +903,43 @@ describe('session state machine', () => {
                     UNPERSISTED_OPERATIONS,
                 ),
                 { seed: 116, numRuns: 5000 },
+            );
+        },
+        60_000,
+    );
+
+    it.each(BEARERS)(
+        'keeps its invariants when rotations cannot be persisted, while bearer tokens %s',
+        async (_label, expiring) => {
+            await fc.assert(
+                everyWorld(
+                    { expiring },
+                    async (world, last) => {
+                        await catchUp(world, 2);
+                        await world.expectSettled(last);
+                    },
+                    UNSAVED_ROTATION_OPERATIONS,
+                ),
+                { seed: 5, numRuns: 5000 },
+            );
+        },
+        60_000,
+    );
+
+    it.each(BEARERS)(
+        'brings every context to the stored session when rotations cannot be persisted, while bearer tokens %s',
+        async (_label, expiring) => {
+            await fc.assert(
+                everyWorld(
+                    { notified: true, expiring },
+                    async (world, last) => {
+                        await world.expectConverged();
+                        await catchUp(world, 2);
+                        await world.expectSettled(last);
+                    },
+                    UNSAVED_ROTATION_OPERATIONS,
+                ),
+                { seed: 5, numRuns: 5000 },
             );
         },
         60_000,
