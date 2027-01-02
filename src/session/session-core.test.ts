@@ -620,6 +620,30 @@ function racedBy(persistence: FakePersistence, writes: Array<SessionTokens | nul
 }
 
 /**
+ * Wrap a persistence so the next conditional write, once answered, runs a task
+ * after the code awaiting that write resumes and before its own caller does.
+ */
+function interruptedAfter(persistence: FakePersistence, task: () => void): SessionPersistence {
+    let pending = true;
+
+    /** Run the task once, after the first answer's awaiting code resumes. */
+    function interrupt<T>(answer: Promise<T>): Promise<T> {
+        if (pending) {
+            pending = false;
+            void answer.then(() => queueMicrotask(task));
+        }
+
+        return answer;
+    }
+
+    return {
+        load: () => persistence.load(),
+        saveIf: (expected, session) => interrupt(persistence.saveIf(expected, session)),
+        clearIf: expected => interrupt(persistence.clearIf(expected)),
+    };
+}
+
+/**
  * Let every queued microtask run.
  */
 async function flush(): Promise<void> {
@@ -3522,6 +3546,63 @@ describe('switchSession', () => {
             expect(persistence.operations).toStrictEqual(operations);
             expect(persistence.snapshot).toStrictEqual({ revision, session: null });
             expect(api.logoutCalls).toStrictEqual([tokens('a')]);
+        },
+    );
+
+    it('is superseded by a sign-out while the switched session fails to persist, signing it out', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const gate = deferred<undefined>();
+        api.switches.push(switched('b'));
+        persistence.saveGate = gate.promise;
+        persistence.saveFailure = new Error('quota');
+
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+        const logout = logoutSession(state, context);
+
+        gate.resolve(undefined);
+        await logout;
+
+        await expect(switching).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(state).toStrictEqual(createInitialSessionState());
+        expect(persistence.operations).toStrictEqual(['load', 'save@1:access-b', 'clear@1', 'load']);
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: null });
+        expect(api.logoutCalls).toStrictEqual([tokens('b'), tokens('a')]);
+    });
+
+    it.each([
+        ['the switched session persists', switched('b'), ['load', 'save@1:access-b', 'clear@2', 'load'], [tokens('b')]],
+        [
+            'a pending session is cleared',
+            { kind: 'interactionRequired', pending: PENDING },
+            ['load', 'clear@1', 'clear@2', 'load'],
+            [],
+        ],
+    ] as const)(
+        'is superseded by a sign-out landing once %s, before the state takes the answer',
+        async (_label, result, operations, relinquished) => {
+            const api = new FakeSessionApi();
+            const persistence = new FakePersistence();
+            const state = createInitialSessionState();
+            let logout: Promise<void> = Promise.resolve();
+            const context = contextOver(
+                api,
+                interruptedAfter(persistence, () => {
+                    logout = logoutSession(state, context);
+                }),
+            );
+            persistence.snapshot = { revision: 1, session: persisted('a') };
+            await hydrateSession(state, context);
+            persistence.operations.length = 0;
+            api.switches.push(result);
+
+            await expect(switchSession(state, context, NORTH)).resolves.toStrictEqual({ kind: 'superseded' });
+            await logout;
+
+            expect(state).toStrictEqual(createInitialSessionState());
+            expect(persistence.operations).toStrictEqual(operations);
+            expect(api.logoutCalls).toStrictEqual([...relinquished, tokens('a')]);
         },
     );
 

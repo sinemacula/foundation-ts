@@ -1036,7 +1036,7 @@ async function installSwitched(scope: Scope, change: Switch, tokens: SessionToke
         return { kind: 'unpersisted', error, issued: tokens };
     }
 
-    if (saved === null) {
+    if (saved === null || !change.turn.isCurrent()) {
         return { kind: 'overtaken', issued: tokens };
     }
 
@@ -1076,7 +1076,7 @@ async function endSwitched<P extends PendingAuthentication>(
         return { kind: 'failed', error };
     }
 
-    if (cleared === null) {
+    if (cleared === null || !change.turn.isCurrent()) {
         return { kind: 'overtaken', issued: null };
     }
 
@@ -1092,7 +1092,7 @@ async function endSwitched<P extends PendingAuthentication>(
  *
  * @param lineage - the lineage the write stores, or null for a clear
  * @param write - the conditional write, given the version it expects
- * @returns the version written while the switch still applies, otherwise null
+ * @returns the version written, or null when nothing was
  */
 async function supplant(
     scope: Scope,
@@ -1109,7 +1109,7 @@ async function supplant(
         if (result.status !== 'changed') {
             ledger.version = { revision: result.revision, lineage };
 
-            return turn.isCurrent() ? ledger.version : null;
+            return ledger.version;
         }
 
         const current = versionOf(result.current);
