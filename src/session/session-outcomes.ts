@@ -128,8 +128,9 @@ export type LoginOutcome<P extends PendingAuthentication = PendingAuthentication
  * - `rejected`: the session was cleared, with the gateway's `reason` when known
  * - `retryable`: the tokens are kept
  * - `failed`: the tokens are kept when the refresh failed or a rotated pair
- *   could not be persisted (the next transition retries persisting it), and
- *   discarded when a refused session could not be cleared from persistence
+ *   could not be persisted (a later hydration or refresh retries persisting
+ *   it), and discarded when a refused session could not be cleared from
+ *   persistence
  * - `interactionRequired`: the session was cleared and the pending session is
  *   handed back
  * - `superseded`: the state held no session, or the one the refresh started on
