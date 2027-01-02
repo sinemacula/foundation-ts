@@ -21,9 +21,11 @@ import {
     logoutSession,
     refreshSession,
     rehydrateSessionUser,
+    replaceAccessToken,
     sessionIdentity,
 } from './session-core';
 import type { SessionLock } from './session-lock';
+import type { RefreshOutcome, RefreshResult } from './session-outcomes';
 import type { SessionState } from './session-state';
 import type { FakeAuthOperation, FakeAuthServerOptions } from './test-support/fake-auth-server';
 import { FakeAuthServer } from './test-support/fake-auth-server';
@@ -211,6 +213,15 @@ interface Queued {
     readonly release: () => void;
 }
 
+/** A refresh raced by another context persisting a pair it could not. */
+interface Race {
+    /** What the refresh reported. */
+    readonly outcome: RefreshOutcome;
+
+    /** Every answer the server gave it. */
+    readonly answers: RefreshResult[];
+}
+
 /**
  * Sign one context in and bring a second in line with it, both with their user
  * loaded.
@@ -240,6 +251,17 @@ function signedOut(server: FakeAuthServer): Array<string | null> {
     return server.requests
         .filter(request => request.operation === 'logout')
         .map(request => server.issuerOf(request.bearer)?.id ?? null);
+}
+
+/**
+ * Read the tokens a context holds.
+ */
+function tokensOf(state: SessionState): Record<string, unknown> {
+    return {
+        accessToken: state.accessToken,
+        refreshToken: state.refreshToken,
+        expiresAtEpochMs: state.expiresAtEpochMs,
+    };
 }
 
 /**
@@ -561,4 +583,102 @@ describe('contexts sharing a persisted session', () => {
             expect(a.state).toStrictEqual(createInitialSessionState());
         },
     );
+
+    describe('when one context persists a pair it could not while another refreshes', () => {
+        /**
+         * Refresh B with its request held before it is sent, or its answer held
+         * once the server has rotated, and hydrate A meanwhile.
+         */
+        async function race(a: Tab, b: Tab, held: 'request' | 'answer'): Promise<Race> {
+            const answers: RefreshResult[] = [];
+            let open!: () => void;
+            const gate = new Promise<void>(resolve => {
+                open = resolve;
+            });
+            const release = held === 'request' ? b.hold('refresh') : open;
+            const { api } = b.context;
+            const refresh = refreshSession(b.state, {
+                ...b.context,
+                api: {
+                    ...api,
+                    refresh: async (refreshToken: string | null): Promise<RefreshResult> => {
+                        const answer = await api.refresh(refreshToken);
+
+                        answers.push(answer);
+
+                        if (held === 'answer') {
+                            await gate;
+                        }
+
+                        return answer;
+                    },
+                },
+            });
+
+            await flush();
+            const hydrate = hydrateSession(a.state, a.context);
+
+            await flush();
+            release();
+
+            const [outcome] = await Promise.all([refresh, hydrate]);
+
+            return { outcome, answers };
+        }
+
+        it.each<[string, 'request' | 'answer', Omit<FakeAuthServerOptions, 'now'>, number]>([
+            ['with no grace window', 'request', { graceMs: 0 }, 0],
+            ['with no grace window', 'answer', { graceMs: 0 }, 0],
+            ['after the grace window', 'request', {}, 31_000],
+            ['after the grace window', 'answer', {}, 31_000],
+            ['in cookie transport', 'request', { transport: 'cookie' }, 0],
+            ['in cookie transport', 'answer', { transport: 'cookie' }, 0],
+        ])(
+            'keeps the rotation the refresh received over an access token it could not persist, %s, holding the %s',
+            async (_label, held, options, wait) => {
+                const built = world(options);
+                const [a, b] = await twoSignedIn(built);
+                const issued = built.server.stepUp(a.state.accessToken);
+                built.storage.failures = 1;
+
+                await expect(
+                    replaceAccessToken(a.state, a.context, { session: sessionIdentity(a.state), ...issued }),
+                ).resolves.toHaveProperty('kind', 'failed');
+
+                const { outcome, answers } = await race(a, b, held);
+
+                expect(outcome).toStrictEqual({ kind: 'refreshed' });
+                expect(answers).toStrictEqual([{ kind: 'refreshed', tokens: tokensOf(b.state) }]);
+                expect(a.state).toStrictEqual({ ...b.state, user: a.state.user });
+
+                built.advance(wait);
+
+                await expect(refreshSession(b.state, b.context)).resolves.toStrictEqual({ kind: 'refreshed' });
+                expect(built.server.session('s1')?.revoked).toBeNull();
+
+                const presented = built.server.requests
+                    .filter(request => request.operation === 'refresh')
+                    .map(request => request.refreshToken);
+
+                expect(new Set(presented).size).toBe(presented.length);
+            },
+        );
+
+        it.each(['request', 'answer'] as const)(
+            'keeps the access token the refresh received over a rotation it could not persist, in cookie transport, holding the %s',
+            async held => {
+                const built = world({ transport: 'cookie' });
+                const [a, b] = await twoSignedIn(built);
+                built.storage.failures = 1;
+
+                await expect(refreshSession(a.state, a.context)).resolves.toHaveProperty('kind', 'failed');
+
+                const { outcome, answers } = await race(a, b, held);
+
+                expect(outcome).toStrictEqual({ kind: 'refreshed' });
+                expect(answers).toStrictEqual([{ kind: 'refreshed', tokens: tokensOf(b.state) }]);
+                expect(a.state).toStrictEqual({ ...b.state, user: a.state.user });
+            },
+        );
+    });
 });

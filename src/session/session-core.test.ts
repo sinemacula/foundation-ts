@@ -1064,6 +1064,139 @@ describe('hydrateSession', () => {
 
         expect(persistence.operations.at(-1)).toBe('load');
     });
+
+    it('persists a pair that could not be persisted under the exchange lock, at once while no exchange holds it', async () => {
+        const { state, persistence, context } = await signedIn(tokens('a'));
+        const exchangeLock = new CountingLock();
+        persistence.saveFailure = new Error('quota');
+        await replaceAccessToken(state, context, stepUp(state));
+
+        await hydrateSession(state, { ...context, exchangeLock });
+
+        expect(exchangeLock.runs).toBe(1);
+        expect(persistence.operations).toStrictEqual(['save@1:stepped', 'save@1:stepped']);
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: steppedUp('refresh-a') });
+    });
+
+    it('takes no exchange lock while nothing is unsaved', async () => {
+        const { state, persistence, context } = await signedIn(tokens('a'));
+        const exchangeLock = new CountingLock();
+
+        await hydrateSession(state, { ...context, exchangeLock });
+
+        expect(exchangeLock.runs).toBe(0);
+        expect(persistence.operations).toStrictEqual(['load']);
+    });
+
+    it('keeps the access token of a grace answer another context received while it waited to persist a rotated pair', async () => {
+        const { state, api, persistence, context, other } = await twoSignedIn(tokens('a'));
+        const response = deferred<RefreshResult>();
+        const answer = tokens('x', { refreshToken: 'refresh-b' });
+        api.refreshes.push({ kind: 'refreshed', tokens: tokens('b') });
+        persistence.saveFailure = new Error('quota');
+        await refreshSession(state, context);
+        api.refreshes.push(response.promise);
+
+        const refreshing = refreshSession(other, context);
+
+        await flush();
+        const hydrating = hydrateSession(state, context);
+
+        await flush();
+        response.resolve({ kind: 'refreshed', tokens: answer });
+
+        await expect(refreshing).resolves.toStrictEqual({ kind: 'refreshed' });
+        await hydrating;
+        expect(tokensOf(other)).toStrictEqual(answer);
+        expect(tokensOf(state)).toStrictEqual(answer);
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: { lineage: HELD, tokens: answer } });
+    });
+
+    it('lets another context report the refusal it received while it waited to persist a rotated pair', async () => {
+        const { state, api, persistence, context, other } = await twoSignedIn(tokens('a'));
+        const response = deferred<RefreshResult>();
+        api.refreshes.push({ kind: 'refreshed', tokens: tokens('b') });
+        persistence.saveFailure = new Error('quota');
+        await refreshSession(state, context);
+        api.refreshes.push(response.promise);
+
+        const refreshing = refreshSession(other, context);
+
+        await flush();
+        const hydrating = hydrateSession(state, context);
+
+        await flush();
+        response.resolve(REJECTED);
+
+        await expect(refreshing).resolves.toStrictEqual(REJECTED);
+        await hydrating;
+        expect(other).toStrictEqual(createInitialSessionState());
+        expect(state).toStrictEqual(createInitialSessionState());
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: null });
+    });
+
+    it('never writes when called before the state held a pair that could not be persisted', async () => {
+        const { state, persistence, context } = await signedIn(tokens('a'));
+        const gate = deferred<undefined>();
+        persistence.saveGate = gate.promise;
+        persistence.saveFailure = new Error('quota');
+
+        const replacing = replaceAccessToken(state, context, stepUp(state));
+
+        await flush();
+        const hydrate = hydrateSession(state, context);
+
+        gate.resolve(undefined);
+        await replacing;
+        await hydrate;
+
+        expect(persistence.operations).toStrictEqual(['save@1:stepped', 'load']);
+        expect(state).toStrictEqual({ ...steppedUp('refresh-a').tokens, user: ALICE });
+    });
+
+    it('propagates a rejected exchange lock while a pair is unsaved, keeping the pair', async () => {
+        const { state, persistence, context } = await signedIn(tokens('a'));
+        const failure = new Error('lock unavailable');
+        persistence.saveFailure = new Error('quota');
+        await replaceAccessToken(state, context, stepUp(state));
+
+        await expect(
+            hydrateSession(state, { ...context, exchangeLock: { run: () => Promise.reject(failure) } }),
+        ).rejects.toBe(failure);
+        expect(persistence.operations).toStrictEqual(['save@1:stepped']);
+        expect(tokensOf(state)).toStrictEqual(steppedUp('refresh-a').tokens);
+    });
+
+    it('is superseded without a write by a clear while it waits on the exchange lock', async () => {
+        const { state, persistence, context } = await signedIn(tokens('a'));
+        const exchangeLock = new InProcessSessionLock();
+        const locked = { ...context, exchangeLock };
+        const gate = deferred<undefined>();
+        persistence.saveFailure = new Error('quota');
+        await replaceAccessToken(state, locked, stepUp(state));
+        const holding = exchangeLock.run(() => gate.promise);
+
+        const hydrate = hydrateSession(state, locked);
+
+        await clearSession(state, locked);
+        gate.resolve(undefined);
+        await holding;
+        await hydrate;
+
+        expect(persistence.operations).toStrictEqual(['save@1:stepped', 'clear@1']);
+        expect(state).toStrictEqual(createInitialSessionState());
+    });
+
+    it('reads the store once an earlier hydration has persisted the unsaved pair', async () => {
+        const { state, persistence, context } = await signedIn(tokens('a'));
+        persistence.saveFailure = new Error('quota');
+        await replaceAccessToken(state, context, stepUp(state));
+
+        await Promise.all([hydrateSession(state, context), hydrateSession(state, context)]);
+
+        expect(persistence.operations).toStrictEqual(['save@1:stepped', 'save@1:stepped', 'load']);
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: steppedUp('refresh-a') });
+    });
 });
 
 describe('loginWithCredentials', () => {
@@ -2239,7 +2372,13 @@ describe('refreshSession', () => {
         await hydrate;
 
         await expect(refresh).resolves.toStrictEqual({ kind: 'refreshed' });
-        expect(persistence.operations).toStrictEqual(['load', 'save@1:access-b', 'save@1:access-b', 'save@2:access-c']);
+        expect(persistence.operations).toStrictEqual([
+            'load',
+            'save@1:access-b',
+            'save@1:access-b',
+            'load',
+            'save@2:access-c',
+        ]);
     });
 
     it('is superseded without a request when a clear overtakes the persisting of an unsaved pair', async () => {
@@ -2294,6 +2433,123 @@ describe('refreshSession', () => {
         expect(outcomes).toStrictEqual([{ kind: 'refreshed' }, { kind: 'refreshed' }, { kind: 'refreshed' }]);
         expect(api.refreshCalls).toStrictEqual(['refresh-a']);
         expect(tokensOf(state)).toStrictEqual(tokens('b'));
+    });
+
+    it('lets a rotation after a hydration persisted the unsaved pair satisfy a second waiting refresh', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        persistence.saveFailure = new Error('quota');
+        await replaceAccessToken(state, context, stepUp(state));
+        api.refreshes.push({ kind: 'refreshed', tokens: tokens('b') }, { kind: 'refreshed', tokens: tokens('c') });
+
+        const hydrate = hydrateSession(state, context);
+        const outcomes = Promise.all([refreshSession(state, context), refreshSession(state, context)]);
+
+        await hydrate;
+
+        await expect(outcomes).resolves.toStrictEqual([{ kind: 'refreshed' }, { kind: 'refreshed' }]);
+        expect(api.refreshCalls).toStrictEqual(['refresh-a']);
+        expect(tokensOf(state)).toStrictEqual(tokens('b'));
+    });
+
+    it('asks the server when a hydration queued ahead of it on a contended lock persisted the pair it held', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const exchangeLock = new InProcessSessionLock();
+        const locked = { ...context, exchangeLock };
+        const gate = deferred<undefined>();
+        api.refreshes.push({ kind: 'refreshed', tokens: tokens('b') }, { kind: 'refreshed', tokens: tokens('c') });
+        persistence.saveFailure = new Error('quota');
+        await refreshSession(state, locked);
+        const holding = exchangeLock.run(() => gate.promise);
+
+        const hydrate = hydrateSession(state, locked);
+        const refresh = refreshSession(state, locked);
+
+        gate.resolve(undefined);
+        await holding;
+        await hydrate;
+
+        await expect(refresh).resolves.toStrictEqual({ kind: 'refreshed' });
+        expect(api.refreshCalls).toStrictEqual(['refresh-a', 'refresh-b']);
+        expect(tokensOf(state)).toStrictEqual(tokens('c'));
+        expect(persistence.operations).toStrictEqual([
+            'load',
+            'save@1:access-b',
+            'save@1:access-b',
+            'load',
+            'save@2:access-c',
+        ]);
+    });
+
+    it('takes without a request a rotation persisted after a hydration persisted the pair it held', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const exchangeLock = new InProcessSessionLock();
+        const locked = { ...context, exchangeLock };
+        const gate = deferred<undefined>();
+        api.refreshes.push({ kind: 'refreshed', tokens: tokens('b') });
+        persistence.saveFailure = new Error('quota');
+        await refreshSession(state, locked);
+        const hydrate = hydrateSession(state, locked);
+        const holding = exchangeLock.run(async () => {
+            await gate.promise;
+            persistence.write(tokens('c'), HELD);
+        });
+
+        const refresh = refreshSession(state, locked);
+
+        await hydrate;
+        gate.resolve(undefined);
+        await holding;
+
+        await expect(refresh).resolves.toStrictEqual({ kind: 'refreshed' });
+        expect(api.refreshCalls).toStrictEqual(['refresh-a']);
+        expect(tokensOf(state)).toStrictEqual(tokens('c'));
+    });
+
+    it('takes without a request a rotation a hydration adopted over the unsaved pair it was called with', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        persistence.saveFailure = new Error('quota');
+        await replaceAccessToken(state, context, stepUp(state));
+        persistence.write(tokens('b'), HELD);
+
+        const hydrate = hydrateSession(state, context);
+        const refresh = refreshSession(state, context);
+
+        await hydrate;
+
+        await expect(refresh).resolves.toStrictEqual({ kind: 'refreshed' });
+        expect(api.refreshCalls).toStrictEqual([]);
+        expect(tokensOf(state)).toStrictEqual(tokens('b'));
+    });
+
+    it('reads the store before asking when a hydration that read before another rotation dropped the pair it was to persist', async () => {
+        const { state, api, persistence, context, other } = await twoSignedIn(tokens('a'));
+        const gate = deferred<undefined>();
+        const answer = deferred<undefined>();
+        api.refreshes.push({ kind: 'refreshed', tokens: tokens('b') });
+        await refreshSession(other, context);
+        persistence.saveGate = gate.promise;
+        persistence.saveFailure = new Error('quota');
+
+        const replacing = replaceAccessToken(state, context, stepUp(state));
+
+        await flush();
+        persistence.loadAnswerGate = answer.promise;
+        const hydrate = hydrateSession(state, context);
+
+        gate.resolve(undefined);
+        await replacing;
+        await flush();
+        api.refreshes.push({ kind: 'refreshed', tokens: tokens('c') });
+        await refreshSession(other, context);
+        const refresh = refreshSession(state, context);
+
+        await flush();
+        answer.resolve(undefined);
+        await hydrate;
+
+        await expect(refresh).resolves.toStrictEqual({ kind: 'refreshed' });
+        expect(api.refreshCalls).toStrictEqual(['refresh-a', 'refresh-b']);
+        expect(tokensOf(state)).toStrictEqual(tokens('c'));
     });
 
     it('clears a refused session at the revision its retried save produced', async () => {
@@ -3110,6 +3366,55 @@ describe('replaceAccessToken', () => {
         expect(persistence.operations).toStrictEqual(['save@1:stepped', 'save@1:stepped']);
         expect(persistence.snapshot).toStrictEqual({ revision: 2, session: steppedUp('refresh-a') });
         expect(state).toStrictEqual({ ...steppedUp('refresh-a').tokens, user: ALICE });
+    });
+
+    it('keeps the rotation of a refresh in another context when the next hydration persists a token it could not', async () => {
+        const { state, api, persistence, context, other } = await twoSignedIn(tokens('a'));
+        const response = deferred<RefreshResult>();
+        persistence.saveFailure = new Error('quota');
+        await replaceAccessToken(state, context, stepUp(state));
+        api.refreshes.push(response.promise, { kind: 'refreshed', tokens: tokens('c') });
+
+        const refreshing = refreshSession(other, context);
+
+        await flush();
+        const hydrate = hydrateSession(state, context);
+
+        await expect(settles(hydrate)).resolves.toBe(false);
+        response.resolve({ kind: 'refreshed', tokens: tokens('b') });
+
+        await expect(refreshing).resolves.toStrictEqual({ kind: 'refreshed' });
+        await hydrate;
+        expect(tokensOf(other)).toStrictEqual(tokens('b'));
+        expect(state).toStrictEqual({ ...tokens('b'), user: ALICE });
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: persisted('b') });
+        expect(persistence.operations).toStrictEqual(['save@1:stepped', 'load', 'save@1:access-b', 'save@1:stepped']);
+
+        await expect(refreshSession(other, context)).resolves.toStrictEqual({ kind: 'refreshed' });
+        expect(api.refreshCalls).toStrictEqual(['refresh-a', 'refresh-b']);
+    });
+
+    it('keeps the rotation of a refresh in another context that hydrates during its request when the next hydration persists a token it could not', async () => {
+        const { state, api, persistence, context, other } = await twoSignedIn(tokens('a'));
+        const response = deferred<RefreshResult>();
+        persistence.saveFailure = new Error('quota');
+        await replaceAccessToken(state, context, stepUp(state));
+        api.refreshes.push(response.promise);
+
+        const refreshing = refreshSession(other, context);
+
+        await flush();
+        const hydrate = hydrateSession(state, context);
+
+        await flush();
+        await hydrateSession(other, context);
+        response.resolve({ kind: 'refreshed', tokens: tokens('b') });
+
+        await expect(refreshing).resolves.toStrictEqual({ kind: 'refreshed' });
+        await hydrate;
+        expect(tokensOf(other)).toStrictEqual(tokens('b'));
+        expect(tokensOf(state)).toStrictEqual(tokens('b'));
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: persisted('b') });
     });
 
     it('is superseded by a clear while a failed persist settles, leaving nothing unsaved', async () => {
