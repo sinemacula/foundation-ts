@@ -112,6 +112,50 @@ const written = await api().send('PATCH', 'widgets/1', { body: { name: 'Renamed'
 const nextTag = written.headers['etag'];
 ```
 
+### HTTP retries
+
+Transient and status retries are off unless a policy is given: `http.retry` at boot, or `retry` on `FetchHttpClient`. A
+`client` factory receives the policy as `tools.retry` and applies it itself. The 401 refresh retry is separate.
+
+```ts
+const core = await bootFoundationCore(
+    { ...options, http: { retry: { attempts: 2, maxRetryAfter: 10_000 } } },
+    { fetchFn },
+);
+```
+
+The policy retries only GETs, `send('GET')` and `downloadResponse` included, and never a write: repeating one safely
+needs an idempotency key, which is the caller's decision. For a GET:
+
+- a `NetworkError`, `TimeoutError` included, waits the backoff, an equal-jittered `ExponentialBackoff` by default;
+- a 429, 502, 503 or 504 whose `Retry-After` parses, as delay-seconds or any of the three HTTP-date forms, waits exactly
+  that long, or fails at once when that exceeds `maxRetryAfter` (30 seconds by default);
+- a 502, 503 or 504 without a usable `Retry-After` waits the backoff, and a 429 without one is not retried;
+- a `MaintenanceError` or `CancelledError` never is.
+
+Each wait spends one of the `attempts` (2 by default). The response-error handler is called once, for the final failure,
+when the final attempt resolved its request and `notifyOnError` is not false; a cancellation, such as an abort during a
+wait, which rejects at once with a `CancelledError`, and a throw from the clock or the backoff are not reported.
+Interceptors re-run on each attempt. The timeout covers each attempt, not the waits, and `maxRetryAfter` bounds each
+wait, not the whole request. HTTP-dates are measured on the client clock, `retry.now`, which defaults to `Date.now`.
+There is no per-request opt-out: a GET that must not be retried this way goes through a client without a policy.
+
+`Retry-After` dates are matched strictly (case-sensitive names, single spaces, `GMT`), and a malformed value counts as
+absent. In a browser, a cross-origin `Retry-After` is visible only when the API lists it in
+`Access-Control-Expose-Headers`; without it a 429 is not retried and a 502, 503 or 504 waits the backoff.
+
+For what the policy does not retry, such as a write refused with a 429 or a `MaintenanceError`,
+`@sinemacula/foundation/http/retry-after` reads the same header as milliseconds, or `null` when absent or malformed.
+Bound the result before waiting on it:
+
+```ts
+const wait = parseRetryAfter(error.headers['retry-after']);
+```
+
+Let one layer retry, since stacked retries multiply. TanStack Query retries a failed query three times by default, so
+with two client retries one failing GET makes up to twelve requests: set its `retry: false`. Unlike TanStack Query, the
+client does not pause retries while offline.
+
 ### Querying
 
 `ApiQuery` speaks the `sinemacula/laravel-api-toolkit` query grammar. It is immutable: every call returns a new
