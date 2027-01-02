@@ -142,6 +142,10 @@
             "types": "./dist/http/module-http-contributions.d.ts",
             "default": "./dist/http/module-http-contributions.js"
         },
+        "./http/retry-after": {
+            "types": "./dist/http/retry-after.d.ts",
+            "default": "./dist/http/retry-after.js"
+        },
         "./http/token-refresh-coordinator": {
             "types": "./dist/http/token-refresh-coordinator.d.ts",
             "default": "./dist/http/token-refresh-coordinator.js"

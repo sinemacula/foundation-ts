@@ -13,6 +13,7 @@ import { Environment } from '../config/environment';
 import { ObjectEnvironmentSource } from '../config/object-environment-source';
 import { RuntimeEnvironmentError } from '../config/runtime-environment-error';
 import { StaticFeatureFlags } from '../feature-flags/static-feature-flags';
+import type { FetchHttpClientRetryOptions } from '../http/fetch-http-client';
 import type { HttpClient, HttpRequest, RequestInterceptor } from '../http/http-client';
 import type { ModuleHttpContributions } from '../http/module-http-contributions';
 import { NullLogger } from '../logging/null-logger';
@@ -43,6 +44,7 @@ import {
     resetFoundationServices,
     toasts,
 } from './services';
+import type { WireHttpClientTools } from './wire-http-client';
 
 /**
  * Build a minimal contract-satisfying configuration fixture.
@@ -562,6 +564,9 @@ interface HttpOptionsUnderTest {
     /** Observer of every attempt's transport outcome. */
     readonly onTransport?: (reachable: boolean, request: HttpRequest) => void;
 
+    /** Retry policy for transient GET failures. */
+    readonly retry?: FetchHttpClientRetryOptions;
+
     /** Arms the default handler's toast. */
     readonly unexpectedErrorToastKey?: string;
 }
@@ -930,6 +935,26 @@ describe('bootFoundationCore', () => {
         });
     });
 
+    it('hands the HTTP client factory the retry policy, or null without one', async () => {
+        const policies: Array<FetchHttpClientRetryOptions | null> = [];
+        const retry = { attempts: 1 };
+
+        /**
+         * Record the policy a factory receives and build a stub client.
+         */
+        const client = (tools: WireHttpClientTools<FoundationConfig>): HttpClient => {
+            policies.push(tools.retry);
+
+            return createHttpClientStub();
+        };
+
+        await bootWith(createCollaborators(), { http: { retry, client } });
+        await bootWith(createCollaborators(), { http: { client } });
+
+        expect(policies).toStrictEqual([retry, null]);
+        expect(policies[0]).toBe(retry);
+    });
+
     it('honours every override and reports the core phases in order', async () => {
         const phases: FoundationCorePhase[] = [];
         const flags = new StaticFeatureFlags({ custom: true });
@@ -1052,6 +1077,42 @@ describe('bootFoundationCore', () => {
             expect(onTransport.mock.calls).toStrictEqual([
                 [true, expect.objectContaining({ url: 'https://api.example.com/items' })],
             ]);
+        });
+
+        it('retries a transient GET failure under the given retry policy', async () => {
+            const fetch = createSequencedFetch(
+                () => new Response('', { status: 503 }),
+                () => Response.json({ ok: true }),
+            );
+
+            const core = await bootWithHttp(fetch, { retry: { attempts: 1, backoff: { delayFor: () => 0 } } });
+
+            await expect(core.http.get('items')).resolves.toStrictEqual({ ok: true });
+            expect(fetch.urls).toStrictEqual([
+                RUNTIME_URL,
+                'https://api.example.com/items',
+                'https://api.example.com/items',
+            ]);
+        });
+
+        it('makes a single attempt without a retry policy', async () => {
+            const fetch = createSequencedFetch(() => new Response('', { status: 503 }));
+
+            const core = await bootWithHttp(fetch, {});
+
+            await expect(core.http.get('items', { notifyOnError: false })).rejects.toHaveProperty('status', 503);
+            expect(fetch.urls).toStrictEqual([RUNTIME_URL, 'https://api.example.com/items']);
+        });
+
+        it('rejects an out-of-range retry bound at the http-client phase and installs no client', async () => {
+            const phases: FoundationCorePhase[] = [];
+
+            await expect(
+                bootWith(createCollaborators(), { http: { retry: { maxRetryAfter: -1 } } }, phases),
+            ).rejects.toThrow('The retry maxRetryAfter must be a number from 0 to 2147483647 ms, got -1.');
+
+            expect(phases.at(-1)).toBe('http-client');
+            expect(Object.keys(resolveServices())).toStrictEqual(BEFORE_HTTP);
         });
 
         it('arms the default handler with the unexpected-error toast key', async () => {

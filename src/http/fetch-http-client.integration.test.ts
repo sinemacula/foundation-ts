@@ -304,6 +304,25 @@ describe('FetchHttpClient over a real socket', { timeout: 10_000 }, () => {
         expect((error as HttpError).headers['retry-after']).toBe('120');
     });
 
+    it('retries a GET refused with a 429 once its Retry-After has passed', async () => {
+        let requests = 0;
+
+        route = (_request, response) => {
+            requests += 1;
+
+            if (requests === 1) {
+                response.writeHead(429, { 'retry-after': '0' }).end();
+            } else {
+                response.writeHead(200, { 'content-type': 'application/json' }).end('{"recovered":true}');
+            }
+        };
+
+        const client = makeClient(createSignal(), { retry: { attempts: 1 } });
+
+        await expect(client.get('/widgets')).resolves.toStrictEqual({ recovered: true });
+        expect(requests).toBe(2);
+    });
+
     it('joins a header the server sends twice and omits its cookies', async () => {
         route = (_request, response) => {
             response.setHeader('x-trace', ['a', 'b']);

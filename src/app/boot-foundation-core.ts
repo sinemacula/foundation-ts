@@ -13,6 +13,7 @@ import type { RuntimeEnvironmentSource } from '../config/runtime-environment';
 import { fetchRuntimeEnvironment } from '../config/runtime-environment';
 import type { FeatureFlags } from '../feature-flags/feature-flags';
 import { StaticFeatureFlags } from '../feature-flags/static-feature-flags';
+import type { FetchHttpClientRetryOptions } from '../http/fetch-http-client';
 import type { HttpClient, RequestInterceptor, ResponseErrorHandler, TransportObserver } from '../http/http-client';
 import type { ModuleHttpContributions } from '../http/module-http-contributions';
 import type { Logger } from '../logging/logger';
@@ -113,6 +114,9 @@ export interface FoundationCoreOptions<T extends FoundationConfig> {
         /** Told of every attempt's transport outcome, such as a connectivity monitor's hints. */
         readonly onTransport?: TransportObserver;
 
+        /** Retry policy for the default client's transient GET failures; omit for none. */
+        readonly retry?: FetchHttpClientRetryOptions;
+
         /** Arms the default handler's toast. */
         readonly unexpectedErrorToastKey?: string;
 
@@ -212,18 +216,7 @@ export async function bootFoundationCore<T extends FoundationConfig>(
 
     options.onPhase?.('http-client');
 
-    const http = wireHttpClient({
-        config: settings,
-        fetchFn: platform.fetchFn,
-        contributions,
-        ...(options.http?.interceptors === undefined ? {} : { interceptors: options.http.interceptors }),
-        ...(options.http?.onResponseError === undefined ? {} : { onResponseError: options.http.onResponseError }),
-        ...(options.http?.onTransport === undefined ? {} : { onTransport: options.http.onTransport }),
-        ...(options.http?.unexpectedErrorToastKey === undefined
-            ? {}
-            : { unexpectedErrorToastKey: options.http.unexpectedErrorToastKey }),
-        ...(options.http?.client === undefined ? {} : { client: options.http.client }),
-    });
+    const http = wireHttpClient({ ...options.http, config: settings, fetchFn: platform.fetchFn, contributions });
 
     return { environment, repository, settings, flags, observability, http };
 }

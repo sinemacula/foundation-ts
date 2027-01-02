@@ -7,6 +7,7 @@
 
 import type { DeepReadonly } from '../config/config-repository';
 import { FetchHttpClient } from '../http/fetch-http-client';
+import type { FetchHttpClientRetryOptions } from '../http/fetch-http-client';
 import type {
     HttpClient,
     HttpRequest,
@@ -42,6 +43,9 @@ export interface WireHttpClientTools<T extends FoundationConfig> {
 
     /** The observer of every attempt's transport outcome, or null when none is wired. */
     readonly onTransport: TransportObserver | null;
+
+    /** The configured retry policy, or null when none is; a factory that builds its own client applies it itself. */
+    readonly retry: FetchHttpClientRetryOptions | null;
 }
 
 /**
@@ -65,6 +69,9 @@ export interface WireHttpClientOptions<T extends FoundationConfig> {
 
     /** Told of every attempt's transport outcome, such as a connectivity monitor's hints. */
     readonly onTransport?: TransportObserver;
+
+    /** Retry policy for the default client's transient GET failures; omit for none. */
+    readonly retry?: FetchHttpClientRetryOptions;
 
     /** Arms the default handler's toast; the kernel ships no translations. */
     readonly unexpectedErrorToastKey?: string;
@@ -90,6 +97,7 @@ export function wireHttpClient<T extends FoundationConfig>(options: WireHttpClie
         onUnauthorized: options.contributions.onUnauthorized,
         onResponseError: composeResponseErrorHandler(options),
         onTransport: options.onTransport ?? null,
+        retry: options.retry ?? null,
     };
 
     const client = options.client?.(tools) ?? buildDefaultClient(tools);
@@ -111,6 +119,7 @@ function buildDefaultClient<T extends FoundationConfig>(tools: WireHttpClientToo
         onResponseError: tools.onResponseError,
         ...(tools.onUnauthorized === null ? {} : { onUnauthorized: tools.onUnauthorized }),
         ...(tools.onTransport === null ? {} : { onTransport: tools.onTransport }),
+        ...(tools.retry === null ? {} : { retry: tools.retry }),
     });
 }
 

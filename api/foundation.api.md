@@ -63,6 +63,7 @@ import { ConfigRepository } from "../config/config-repository.js";
 import type { Environment } from "../config/environment.js";
 import type { RuntimeEnvironmentSource } from "../config/runtime-environment.js";
 import type { FeatureFlags } from "../feature-flags/feature-flags.js";
+import type { FetchHttpClientRetryOptions } from "../http/fetch-http-client.js";
 import type { HttpClient, RequestInterceptor, ResponseErrorHandler, TransportObserver } from "../http/http-client.js";
 import type { ModuleHttpContributions } from "../http/module-http-contributions.js";
 import type { Logger } from "../logging/logger.js";
@@ -98,6 +99,7 @@ export interface FoundationCoreOptions<T extends FoundationConfig> {
         readonly interceptors?: readonly RequestInterceptor[];
         readonly onResponseError?: ResponseErrorHandler;
         readonly onTransport?: TransportObserver;
+        readonly retry?: FetchHttpClientRetryOptions;
         readonly unexpectedErrorToastKey?: string;
         readonly client?: (tools: WireHttpClientTools<T>) => HttpClient;
     };
@@ -208,6 +210,7 @@ Exported as `@sinemacula/foundation/app/wire-http-client`.
 
 ```ts
 import type { DeepReadonly } from "../config/config-repository.js";
+import type { FetchHttpClientRetryOptions } from "../http/fetch-http-client.js";
 import type { HttpClient, RequestInterceptor, ResponseErrorHandler, TransportObserver, UnauthorizedHandler } from "../http/http-client.js";
 import type { ModuleHttpContributions } from "../http/module-http-contributions.js";
 import type { FoundationConfig } from "./foundation-config.js";
@@ -218,6 +221,7 @@ export interface WireHttpClientTools<T extends FoundationConfig> {
     readonly onUnauthorized: UnauthorizedHandler | null;
     readonly onResponseError: ResponseErrorHandler;
     readonly onTransport: TransportObserver | null;
+    readonly retry: FetchHttpClientRetryOptions | null;
 }
 export interface WireHttpClientOptions<T extends FoundationConfig> {
     readonly config: DeepReadonly<T>;
@@ -226,6 +230,7 @@ export interface WireHttpClientOptions<T extends FoundationConfig> {
     readonly contributions: ModuleHttpContributions;
     readonly onResponseError?: ResponseErrorHandler;
     readonly onTransport?: TransportObserver;
+    readonly retry?: FetchHttpClientRetryOptions;
     readonly unexpectedErrorToastKey?: string;
     readonly client?: (tools: WireHttpClientTools<T>) => HttpClient;
 }
@@ -531,6 +536,8 @@ export interface RetryBackoff {
 export interface FetchHttpClientRetryOptions {
     readonly attempts?: number;
     readonly backoff?: RetryBackoff;
+    readonly maxRetryAfter?: number;
+    readonly now?: () => number;
 }
 export interface FetchHttpClientOptions {
     readonly baseUrl: string;
@@ -700,6 +707,14 @@ export interface ModuleHttpContributions {
     readonly onUnauthorized: UnauthorizedHandler | null;
     readonly responseErrorHandlers: readonly ResponseErrorHandler[];
 }
+```
+
+## dist/http/retry-after.d.ts
+
+Exported as `@sinemacula/foundation/http/retry-after`.
+
+```ts
+export declare function parseRetryAfter(value: string | null | undefined, now?: number): number | null;
 ```
 
 ## dist/http/token-refresh-coordinator.d.ts
