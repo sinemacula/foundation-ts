@@ -53,12 +53,13 @@ export interface SessionCoreContext<
     U extends SessionUser = SessionUser,
     C = PasswordCredentials,
     P extends PendingAuthentication = PendingAuthentication,
+    D = unknown,
 > {
     /** The asynchronous store the session snapshot persists to. */
     readonly persistence: SessionPersistence;
 
     /** The session API gateway. */
-    readonly api: SessionApi<U, C, P>;
+    readonly api: SessionApi<U, C, P, D>;
 
     /** Resolve the stable device fingerprint. */
     readonly device: () => SessionDevice;
@@ -68,6 +69,14 @@ export interface SessionCoreContext<
 
     /** Serialises every sign-in, refresh, sign-out and access-token replacement across the contexts sharing the persisted session, such as a Web Lock, and is never the persistence's own lock; a request that never settles holds every later exchange, so give the HTTP client a timeout that aborts it. Default: one in-process lock per state, which suffices only while one state uses the persisted session. */
     readonly exchangeLock?: SessionLock;
+}
+
+/**
+ * Options for one sign-in through {@link loginWithCredentials}.
+ */
+export interface LoginOptions<D = unknown> {
+    /** Receive the details the gateway returned with the issued tokens, at most once and synchronously, as soon as it answers and before the session is installed, even when the sign-in then fails or is superseded; a synchronous throw fails the sign-in and propagates unchanged, and a returned promise is neither awaited nor handled. */
+    readonly onDetails?: (details: D) => void;
 }
 
 /**
@@ -174,7 +183,7 @@ interface Installed {
 /**
  * A sign-in's credential exchange.
  */
-interface Exchange<P extends PendingAuthentication> {
+interface Exchange<P extends PendingAuthentication, D> {
     /** The sign-in attempt. */
     readonly attempt: object;
 
@@ -182,7 +191,10 @@ interface Exchange<P extends PendingAuthentication> {
     readonly lineage: string;
 
     /** Send the sign-in request, presenting the given refresh token. */
-    readonly send: (refreshToken: string | null) => Promise<LoginResult<P>>;
+    readonly send: (refreshToken: string | null) => Promise<LoginResult<P, D>>;
+
+    /** Hand the details returned with an issued session to the sign-in. */
+    readonly receive: (details: D) => void;
 
     /** Sign an issued session out on the server, swallowing a failure. */
     readonly signOut: (tokens: SessionTokens) => Promise<void>;
@@ -293,14 +305,28 @@ export async function hydrateSession<U extends SessionUser, C>(
  * the server may supersede the held session. When persisting or loading the
  * user fails, the session is rolled back and the failure rethrown.
  *
+ * The details the gateway returns with the issued tokens go to
+ * `options.onDetails` at most once, as soon as it answers and before the
+ * session is installed, so they arrive even when the sign-in then fails or is
+ * superseded; the core keeps them out of the state, persistence, outcomes and
+ * its errors. A synchronous throw from `onDetails` discards the issued session
+ * and is rethrown unchanged.
+ *
  * @throws {@link SessionError} when the context creates an empty lineage,
  * before anything is sent
+ * @throws whatever `onDetails` throws, once the issued session is discarded
  */
 export async function loginWithCredentials<
     U extends SessionUser,
     C,
     P extends PendingAuthentication = PendingAuthentication,
->(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C, P>, credentials: C): Promise<LoginOutcome<P>> {
+    D = unknown,
+>(
+    state: SessionState<U>,
+    context: SessionCoreContext<NoInfer<U>, C, P, D>,
+    credentials: C,
+    options?: LoginOptions<NoInfer<D>>,
+): Promise<LoginOutcome<P>> {
     const scope = scopeOf(state, context);
     const lineage = createLineage(context);
     const device = context.device();
@@ -313,6 +339,7 @@ export async function loginWithCredentials<
             attempt,
             lineage,
             send: refreshToken => context.api.login(credentials, device, refreshToken),
+            receive: details => options?.onDetails?.(details),
             signOut: async tokens => {
                 try {
                     await context.api.logout(tokens);
@@ -526,21 +553,22 @@ export function sessionIdentity(state: SessionState<SessionUser>): object | null
 }
 
 /**
- * Send a sign-in, install the session it issues and persist it, all while
- * holding the exchange lock. A session that cannot be persisted, or that a
- * later sign-in overtook before it was, is rolled back before the lock is
- * released, so no context holds a session whose version was never written. An
- * issued session no context holds is signed out on the server, deleting its
- * cookie before another context's exchange can present it. A session issued
- * after the sign-in was overtaken also signs the state out when its refresh
- * credential was not handed back, since the cookie carrying it no longer
- * belongs to the held session.
+ * Send a sign-in, hand over the details it returns before anything else, then
+ * install the session it issues and persist it, all while holding the exchange
+ * lock. A session that cannot be persisted, or that a later sign-in overtook
+ * before it was, is rolled back before the lock is released, so no context
+ * holds a session whose version was never written. An issued session no context
+ * holds is signed out on the server, deleting its cookie before another
+ * context's exchange can present it. A session issued after the sign-in was
+ * overtaken, or whose details could not be handed over, is never installed and
+ * also signs the state out when its refresh credential was not handed back,
+ * since the cookie carrying it no longer belongs to the held session.
  *
  * @returns the installed sign-in, or what the sign-in reports instead
  */
-async function exchangeCredentials<P extends PendingAuthentication>(
+async function exchangeCredentials<P extends PendingAuthentication, D>(
     scope: Scope,
-    exchange: Exchange<P>,
+    exchange: Exchange<P, D>,
 ): Promise<Installed | Exclude<LoginOutcome<P>, typeof AUTHENTICATED>> {
     const { state, ledger } = scope;
 
@@ -553,21 +581,24 @@ async function exchangeCredentials<P extends PendingAuthentication>(
 
     const result = await exchange.send(state.refreshToken);
 
-    if (!isLatest()) {
-        if (result.kind === 'authenticated') {
-            await exchange.signOut(result.tokens);
-
-            // Its cookie may have replaced the held session's refresh cookie.
-            if (result.tokens.refreshToken === null) {
-                await reset(scope).catch(() => undefined);
-            }
-        }
-
-        return SUPERSEDED;
+    if (result.kind === 'interactionRequired') {
+        return isLatest() ? result : SUPERSEDED;
     }
 
-    if (result.kind === 'interactionRequired') {
-        return result;
+    try {
+        if (result.details !== undefined) {
+            exchange.receive(result.details);
+        }
+    } catch (error) {
+        await abandon(scope, exchange, result.tokens);
+
+        throw error;
+    }
+
+    if (!isLatest()) {
+        await abandon(scope, exchange, result.tokens);
+
+        return SUPERSEDED;
     }
 
     const persisted: PersistedSession = { lineage: exchange.lineage, tokens: result.tokens };
@@ -603,6 +634,23 @@ async function exchangeCredentials<P extends PendingAuthentication>(
     }
 
     return isCurrent() ? { kind: 'installed', isCurrent } : SUPERSEDED;
+}
+
+/**
+ * Sign out a session issued to a sign-in that will not install it, and the
+ * state too when its refresh credential was not handed back.
+ */
+async function abandon(
+    scope: Scope,
+    exchange: Pick<Exchange<PendingAuthentication, unknown>, 'signOut'>,
+    tokens: SessionTokens,
+): Promise<void> {
+    await exchange.signOut(tokens);
+
+    // Its cookie may have replaced the held session's refresh cookie.
+    if (tokens.refreshToken === null) {
+        await reset(scope).catch(() => undefined);
+    }
 }
 
 /**

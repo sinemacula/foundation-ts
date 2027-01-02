@@ -45,13 +45,16 @@ export type RefreshRejectionReason = 'missingCookie';
 /**
  * A gateway's answer to a sign-in.
  */
-export type LoginResult<P extends PendingAuthentication = PendingAuthentication> =
+export type LoginResult<P extends PendingAuthentication = PendingAuthentication, D = unknown> =
     | {
           /** The sign-in issued tokens. */
           readonly kind: 'authenticated';
 
           /** The issued tokens. */
           readonly tokens: SessionTokens;
+
+          /** What the API returned with the tokens, such as recovery codes shown only once; handed to the sign-in's `onDetails`, never stored by the core. */
+          readonly details?: D;
       }
     | {
           /** The sign-in needs a further step before it issues tokens. */
