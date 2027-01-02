@@ -6,11 +6,12 @@
  * sign-in, sign-out or clear has started, or a hydration started after it has
  * replaced the session, and a sign-out or clear removes whatever session is
  * then held unless a sign-in has landed since. A refresh or user fetch applies
- * only to the session it started on, which every rotation of it keeps, from
- * this context or another, and every other change replaces. Credential
- * exchanges run one at a time under the exchange lock, across every context
- * sharing it, and a state's persistence operations one at a time, each
- * re-checking supersession before it writes. A stored snapshot of the held
+ * only to the session it started on, and an access-token replacement only to
+ * the session it names, which every rotation of it keeps, from this context or
+ * another, and every other change replaces. Credential exchanges and
+ * access-token replacements run one at a time under the exchange lock, across
+ * every context sharing it, and a state's persistence operations one at a time,
+ * each re-checking supersession before it writes. A stored snapshot of the held
  * sign-in at a higher revision only updates the tokens; any other version
  * replaces the session, or signs it out when the snapshot holds none or its
  * revision is lower, so a rotated pair that could not be persisted is never
@@ -24,7 +25,13 @@ import { InProcessSessionLock } from './in-process-session-lock';
 import type { PasswordCredentials, SessionApi, SessionDevice } from './session-api';
 import { SessionError } from './session-error';
 import type { SessionLock } from './session-lock';
-import type { LoginOutcome, LoginResult, RefreshOutcome, RefreshResult } from './session-outcomes';
+import type {
+    AccessTokenReplacementOutcome,
+    LoginOutcome,
+    LoginResult,
+    RefreshOutcome,
+    RefreshResult,
+} from './session-outcomes';
 import { classifyRefreshError } from './session-outcomes';
 import type {
     PersistedSession,
@@ -54,8 +61,23 @@ export interface SessionCoreContext<U extends SessionUser = SessionUser, C = Pas
     /** Create the lineage of a new sign-in: a non-empty string unique to it, such as a random UUID; not a secret. */
     readonly createLineage: () => string;
 
-    /** Serialises every sign-in, refresh and sign-out exchange across the contexts sharing the persisted session, such as a Web Lock, and is never the persistence's own lock; a request that never settles holds every later exchange, so give the HTTP client a timeout that aborts it. Default: one in-process lock per state, which suffices only while one state uses the persisted session. */
+    /** Serialises every sign-in, refresh, sign-out and access-token replacement across the contexts sharing the persisted session, such as a Web Lock, and is never the persistence's own lock; a request that never settles holds every later exchange, so give the HTTP client a timeout that aborts it. Default: one in-process lock per state, which suffices only while one state uses the persisted session. */
     readonly exchangeLock?: SessionLock;
+}
+
+/**
+ * An access token issued for the session the state holds, such as after the
+ * person confirmed who they are, leaving its refresh credential unchanged.
+ */
+export interface AccessTokenReplacement {
+    /** The session the token was issued for: {@link sessionIdentity} read from this state before the request that obtained it was sent. */
+    readonly session: object | null;
+
+    /** The new bearer token. */
+    readonly accessToken: string;
+
+    /** The new token's absolute expiry in epoch milliseconds; null disables proactive refresh. */
+    readonly expiresAtEpochMs: number | null;
 }
 
 /**
@@ -65,7 +87,7 @@ interface Ledger {
     /** Advanced by every sign-in that installs a session, every sign-out and clear, and adopting another sign-in's session. */
     epoch: object;
 
-    /** The session refreshes and user fetches belong to, kept across a rotation and replaced by any other change. */
+    /** The session refreshes, user fetches and access-token replacements belong to, kept across a rotation and replaced by any other change. */
     session: object;
 
     /** The identity of the session the state holds, kept until that session is replaced or cleared. */
@@ -122,7 +144,8 @@ interface Scope {
 }
 
 /**
- * How a hydration or refresh tells whether it still applies.
+ * How a hydration, refresh or access-token replacement tells whether it still
+ * applies.
  */
 interface Turn {
     /** Whether the transition still applies. */
@@ -177,6 +200,29 @@ interface Refresh {
 const AUTHENTICATED = { kind: 'authenticated' } as const;
 const SUPERSEDED = { kind: 'superseded' } as const;
 const REFRESHED = { kind: 'refreshed' } as const;
+const REPLACED = { kind: 'replaced' } as const;
+const SAVED = { kind: 'saved' } as const;
+const ADOPTED = { kind: 'adopted' } as const;
+
+/**
+ * What persisting a rotated pair came to: saved and applied, superseded, or a
+ * rotation of the session another context persisted first adopted instead.
+ */
+type RotationSave = typeof SAVED | typeof ADOPTED | typeof SUPERSEDED;
+
+/**
+ * What storing a rotated pair came to, a failure to persist it keeping it in
+ * state.
+ */
+type RotationStore =
+    | RotationSave
+    | {
+          /** The rotated pair could not be persisted, and is kept in state. */
+          readonly kind: 'failed';
+
+          /** The persistence failure. */
+          readonly error: unknown;
+      };
 
 /**
  * The ledger of each state.
@@ -331,6 +377,47 @@ export async function refreshSession<U extends SessionUser, C>(
 
     try {
         return await exchangeLockOf(context, ledger).run(() => exchangeRefresh(scope, context.api, refresh));
+    } catch (error) {
+        return { kind: 'failed', error };
+    }
+}
+
+/**
+ * Replace the access token of the session the state holds with one issued for
+ * it, keeping its refresh token.
+ *
+ * The replacement names its session by the {@link sessionIdentity} read from
+ * this state before the request that obtained the token was sent, since one
+ * read afterwards cannot tell the session the token was issued for, and applies
+ * only while the state still holds that session: once it is signed out or
+ * replaced, in this context or by adopting another context's session, the token
+ * is discarded. Under the exchange lock, after any refresh in flight, the token
+ * is persisted with the latest refresh token held, over each rotation of the
+ * session another context persisted first. When it cannot be persisted it is
+ * kept in state all the same, and the next hydration or refresh persists it.
+ * The identity guards only against local supersession: the token must have been
+ * issued for that session, by a confirmation that left its refresh credential
+ * unchanged.
+ */
+export async function replaceAccessToken<U extends SessionUser, C>(
+    state: SessionState<U>,
+    context: SessionCoreContext<NoInfer<U>, C>,
+    replacement: AccessTokenReplacement,
+): Promise<AccessTokenReplacementOutcome> {
+    const scope = scopeOf(state, context);
+    const { ledger } = scope;
+    const lineage = ledger.lineage;
+
+    if (lineage === null || replacement.session !== ledger.session) {
+        return SUPERSEDED;
+    }
+
+    const turn: Turn = { isCurrent: () => ledger.session === replacement.session, attempt: ledger.signInAttempt };
+
+    try {
+        return await exchangeLockOf(context, ledger).run(() =>
+            ledger.operations.run(() => storeReplacement(scope, turn, lineage, replacement)),
+        );
     } catch (error) {
         return { kind: 'failed', error };
     }
@@ -548,8 +635,9 @@ async function exchangeRefresh<U extends SessionUser, C>(
 
     if (result.kind === 'refreshed') {
         const rotation: PersistedSession = { lineage: refresh.lineage, tokens: result.tokens };
+        const stored = await ledger.operations.run(() => storeRotation(scope, turn, presented, rotation));
 
-        return ledger.operations.run(() => storeRotation(scope, turn, presented, rotation));
+        return isApplied(stored) ? REFRESHED : stored;
     }
 
     if (result.kind === 'retryable' || result.kind === 'failed') {
@@ -600,12 +688,36 @@ function reconcile(scope: Scope, refresh: Refresh): Promise<RefreshOutcome | nul
 async function retryUnsaved(scope: Scope, turn: Turn): Promise<RefreshOutcome | null> {
     const { ledger } = scope;
     const retried = await ledger.operations.run(() =>
-        ledger.unsaved === null
-            ? Promise.resolve(REFRESHED)
-            : storeRotation(scope, turn, ledger.version, ledger.unsaved),
+        ledger.unsaved === null ? Promise.resolve(SAVED) : storeRotation(scope, turn, ledger.version, ledger.unsaved),
     );
 
-    return retried.kind === 'refreshed' ? null : retried;
+    return isApplied(retried) ? null : retried;
+}
+
+/**
+ * Persist a replaced access token with the latest refresh token held, writing
+ * it again over each rotation of the session another context persisted first.
+ */
+async function storeReplacement(
+    scope: Scope,
+    turn: Turn,
+    lineage: string,
+    replacement: AccessTokenReplacement,
+): Promise<AccessTokenReplacementOutcome> {
+    const { state, ledger } = scope;
+    let stored: RotationStore;
+
+    do {
+        const tokens: SessionTokens = {
+            accessToken: replacement.accessToken,
+            refreshToken: state.refreshToken,
+            expiresAtEpochMs: replacement.expiresAtEpochMs,
+        };
+
+        stored = await storeRotation(scope, turn, ledger.version, { lineage, tokens });
+    } while (stored.kind === 'adopted');
+
+    return stored.kind === 'saved' ? REPLACED : stored;
 }
 
 /**
@@ -680,7 +792,7 @@ async function storeRotation(
     turn: Turn,
     expected: SessionVersion,
     rotation: PersistedSession,
-): Promise<RefreshOutcome> {
+): Promise<RotationStore> {
     if (!turn.isCurrent()) {
         return SUPERSEDED;
     }
@@ -703,15 +815,15 @@ async function storeRotation(
  * Persist a rotated pair at the expected version and apply it, or adopt the
  * session another context persisted first. A persistence failure propagates.
  *
- * @returns refreshed when the state still holds the rotated session, otherwise
- * superseded
+ * @returns saved or adopted when the state still holds the rotated session,
+ * otherwise superseded
  */
 async function saveRotation(
     scope: Scope,
     turn: Turn,
     expected: SessionVersion,
     rotation: PersistedSession,
-): Promise<RefreshOutcome> {
+): Promise<RotationSave> {
     const { state, ledger } = scope;
     const result = await scope.persistence.saveIf(expected, rotation);
 
@@ -727,12 +839,20 @@ async function saveRotation(
         setTokens(state, rotation.tokens);
         ledger.unsaved = null;
 
-        return REFRESHED;
+        return SAVED;
     }
 
     adopt(scope, result.current, turn.attempt);
 
-    return turn.isCurrent() ? REFRESHED : SUPERSEDED;
+    return turn.isCurrent() ? ADOPTED : SUPERSEDED;
+}
+
+/**
+ * Check whether storing a rotated pair left the state holding the session it
+ * rotated.
+ */
+function isApplied(stored: RotationStore): stored is typeof SAVED | typeof ADOPTED {
+    return stored.kind === 'saved' || stored.kind === 'adopted';
 }
 
 /**

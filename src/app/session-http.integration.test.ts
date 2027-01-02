@@ -12,20 +12,22 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createBearerTokenInterceptor } from '../http/bearer-token-interceptor';
 import type { HttpClient, HttpRequest, RequestInterceptor, UnauthorizedHandler } from '../http/http-client';
 import { CancelledError, HttpError } from '../http/http-error';
+import { readStepUpChallenge } from '../http/step-up-challenge';
 import { TokenRefreshCoordinator } from '../http/token-refresh-coordinator';
 import type { ErrorReporter } from '../reporting/error-reporter';
 import { createDefaultSessionApi } from '../session/default-session-api';
 import { KeyValueSessionPersistence } from '../session/key-value-session-persistence';
 import type { PasswordCredentials, SessionDevice } from '../session/session-api';
-import type { SessionCoreContext } from '../session/session-core';
+import type { AccessTokenReplacement, SessionCoreContext } from '../session/session-core';
 import {
     createInitialSessionState,
     loginWithCredentials,
     logoutSession,
     refreshSession,
+    replaceAccessToken,
     sessionIdentity,
 } from '../session/session-core';
-import type { LoginOutcome, RefreshOutcome } from '../session/session-outcomes';
+import type { AccessTokenReplacementOutcome, LoginOutcome, RefreshOutcome } from '../session/session-outcomes';
 import type { SessionState } from '../session/session-state';
 import type { SessionTokens } from '../session/session-tokens';
 import type { FakeAuthOperation } from '../session/test-support/fake-auth-server';
@@ -89,6 +91,11 @@ interface Harness {
     signOut(): Promise<void>;
 
     /**
+     * Install an access token issued for a session.
+     */
+    replace(replacement: AccessTokenReplacement): Promise<AccessTokenReplacementOutcome>;
+
+    /**
      * Request a protected resource.
      */
     get(path: string, options?: ResourceOptions): Promise<ResourceBody>;
@@ -102,9 +109,9 @@ interface Harness {
     hold(path: string): () => void;
 
     /**
-     * Answer the next request to a path with a bare status.
+     * Answer the next request to a path with a status and no body.
      */
-    failNext(path: string, status: number): void;
+    failNext(path: string, status: number, headers?: Readonly<Record<string, string>>): void;
 
     /**
      * Move the clock on.
@@ -126,6 +133,7 @@ const ALICE: PasswordCredentials = { email: 'alice@example.com', password: 'secr
 const BOB: PasswordCredentials = { email: 'bob@example.com', password: 'secret' };
 const DEVICE: SessionDevice = { uuid: 'device', os: 'iOS' };
 const ACCESS_TTL_MS = 900_000;
+const STEP_UP = 'Bearer error="insufficient_user_authentication", acr_values="urn:example:mfa", max_age=300';
 
 /**
  * Read the bearer token an authorization header carries, if any.
@@ -203,9 +211,9 @@ interface AuthFetch {
     hold(path: string): () => void;
 
     /**
-     * Answer the next request to a path with a bare status.
+     * Answer the next request to a path with a status and no body.
      */
-    failNext(path: string, status: number): void;
+    failNext(path: string, status: number, headers?: Readonly<Record<string, string>>): void;
 }
 
 /**
@@ -262,7 +270,7 @@ function authRoutes(now: () => number): Readonly<Record<string, (call: AuthCall)
 function createAuthFetch(server: FakeAuthServer, now: () => number): AuthFetch {
     const routes = authRoutes(now);
     const holds = new Map<string, Promise<void>>();
-    const failures = new Map<string, number>();
+    const failures = new Map<string, ResponseInit>();
 
     /**
      * Answer a request through its route, or as a protected resource.
@@ -295,7 +303,7 @@ function createAuthFetch(server: FakeAuthServer, now: () => number): AuthFetch {
         if (failure !== undefined) {
             failures.delete(path);
 
-            return new Response('', { status: failure });
+            return new Response('', failure);
         }
 
         try {
@@ -319,8 +327,8 @@ function createAuthFetch(server: FakeAuthServer, now: () => number): AuthFetch {
 
             return release;
         },
-        failNext: (path, status) => {
-            failures.set(path, status);
+        failNext: (path, status, headers = {}) => {
+            failures.set(path, { status, headers });
         },
     };
 }
@@ -395,6 +403,7 @@ function createHarness(): Harness {
 
             return logoutSession(state, contextOf());
         },
+        replace: replacement => replaceAccessToken(state, contextOf(), replacement),
         get: (path, options = {}) => {
             const signals = [options.signal, options.bound === true ? scope.signal : undefined].filter(
                 (signal): signal is AbortSignal => signal !== undefined,
@@ -671,6 +680,49 @@ describe('session and HTTP client wiring', () => {
         await signingOut;
         expect(harness.outcomes).toStrictEqual([{ kind: 'refreshed' }]);
         expect(harness.sent('/x')).toStrictEqual([`Bearer ${first}`]);
+    });
+
+    it('refuses a step-up challenge without a refresh or a report, then serves the request with the new token', async () => {
+        const harness = createHarness();
+
+        await harness.signIn(ALICE);
+
+        const first = harness.state.accessToken;
+        const session = harness.server.sessionOf(first)?.id;
+
+        harness.failNext('/payments', 401, { 'WWW-Authenticate': STEP_UP });
+
+        const refusal = await harness.get('/payments').catch((error: unknown) => error);
+
+        expect(readStepUpChallenge(refusal)).toStrictEqual({ acrValues: ['urn:example:mfa'], maxAgeSeconds: 300 });
+        expect(harness.sent('/payments')).toStrictEqual([`Bearer ${first}`]);
+        expect(harness.outcomes).toStrictEqual([]);
+        expect(harness.reporter.captureError).not.toHaveBeenCalled();
+
+        const identity = sessionIdentity(harness.state);
+        const issued = harness.server.stepUp(harness.state.accessToken);
+
+        await expect(harness.replace({ session: identity, ...issued })).resolves.toStrictEqual({ kind: 'replaced' });
+        await expect(harness.get('/payments')).resolves.toStrictEqual({ path: '/payments', session });
+        expect(harness.sent('/payments')).toStrictEqual([`Bearer ${first}`, `Bearer ${issued.accessToken}`]);
+        expect(harness.served('refresh')).toBe(0);
+    });
+
+    it('refuses a step-up token obtained for a session a sign-in replaced meanwhile', async () => {
+        const harness = createHarness();
+
+        await harness.signIn(ALICE);
+
+        const identity = sessionIdentity(harness.state);
+        const issued = harness.server.stepUp(harness.state.accessToken);
+
+        await harness.signIn(BOB);
+
+        const held = { ...harness.state };
+
+        await expect(harness.replace({ session: identity, ...issued })).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(harness.state).toStrictEqual(held);
+        expect(harness.state.accessToken).not.toBe(issued.accessToken);
     });
 
     it('cancels a bound retry approved just before the session is replaced', async () => {

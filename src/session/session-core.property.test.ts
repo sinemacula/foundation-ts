@@ -23,16 +23,19 @@ import {
     logoutSession,
     refreshSession,
     rehydrateSessionUser,
+    replaceAccessToken,
+    sessionIdentity,
 } from './session-core';
 import type { SessionPersistence, SessionSnapshot } from './session-persistence';
 import type { SessionState } from './session-state';
+import type { SessionTokens } from './session-tokens';
 import { FakeAuthServer } from './test-support/fake-auth-server';
 
 /** A context of the two. */
 type Who = 'a' | 'b';
 
 /** A transition one context can make. */
-type Operation = 'hydrate' | 'alice' | 'bob' | 'refused' | 'refresh' | 'logout' | 'clear' | 'rehydrate';
+type Operation = 'hydrate' | 'alice' | 'bob' | 'refused' | 'refresh' | 'stepUp' | 'logout' | 'clear' | 'rehydrate';
 
 /** A generated step. */
 interface Step {
@@ -76,6 +79,8 @@ interface Party {
     readonly context: SessionCoreContext;
 }
 
+const REFRESH_TOKEN_SESSION = /^refresh-(s\d+)-/u;
+
 const CREDENTIALS: Readonly<Record<'alice' | 'bob' | 'refused', PasswordCredentials>> = {
     alice: { email: 'alice@example.com', password: 'secret' },
     bob: { email: 'bob@example.com', password: 'secret' },
@@ -111,6 +116,9 @@ class World {
 
     /** The two contexts. */
     readonly parties: Readonly<Record<Who, Party>>;
+
+    /** Every rejection of a transition that must never reject. */
+    readonly failures: unknown[] = [];
 
     /** The persistence every context shares. */
     readonly #persistence = new KeyValueSessionPersistence(this.storage, { lock: new InProcessSessionLock() });
@@ -202,6 +210,9 @@ class World {
             case 'rehydrate':
                 this.#start(rehydrateSessionUser(state, context));
                 break;
+            case 'stepUp':
+                this.#start(this.#stepUp(who));
+                break;
             default:
                 this.#start(loginWithCredentials(state, context, CREDENTIALS[operation]));
         }
@@ -231,10 +242,52 @@ class World {
     }
 
     /**
+     * Assert every access token was issued for the session the same state's
+     * refresh token names, where the refresh token travels in the body.
+     */
+    expectTokensShareTheirSession(): void {
+        for (const { state } of Object.values(this.parties)) {
+            if (state.refreshToken !== null) {
+                expect(this.server.issuerOf(state.accessToken)?.id).toBe(
+                    REFRESH_TOKEN_SESSION.exec(state.refreshToken)?.[1],
+                );
+            }
+        }
+    }
+
+    /**
      * Read the stored snapshot.
      */
     stored(): Promise<SessionSnapshot> {
         return this.#persistence.load();
+    }
+
+    /**
+     * Confirm the person and install the access token the server issues: the
+     * identity is read first, the bearer only as the confirmation is sent, as a
+     * late interceptor attaches it, and the token installed a turn later. A
+     * refused confirmation ends quietly; a rejected installation is recorded.
+     */
+    async #stepUp(who: Who): Promise<void> {
+        const { state, context } = this.parties[who];
+        const session = sessionIdentity(state);
+        let issued: Pick<SessionTokens, 'accessToken' | 'expiresAtEpochMs'>;
+
+        await this.#turn(`${who} step-up`);
+
+        try {
+            issued = this.server.stepUp(state.accessToken);
+        } catch {
+            return;
+        }
+
+        await this.#turn(`${who} install`);
+
+        try {
+            await replaceAccessToken(state, context, { session, ...issued });
+        } catch (error) {
+            this.failures.push(error);
+        }
     }
 
     /**
@@ -323,6 +376,7 @@ const command: fc.Arbitrary<Command> = fc.oneof(
                 ...repeat('bob', 3),
                 ...repeat('refused', 2),
                 ...repeat('refresh', 5),
+                ...repeat('stepUp', 2),
                 ...repeat('rehydrate', 2),
                 'logout',
                 'clear',
@@ -356,6 +410,7 @@ describe('session state machine', () => {
 
                     await world.drain();
                     world.expectUsersOwnTheirSessions();
+                    world.expectTokensShareTheirSession();
 
                     if (last !== null) {
                         world.run(last.who, last.operation);
@@ -386,6 +441,8 @@ describe('session state machine', () => {
                     }
 
                     world.expectUsersOwnTheirSessions();
+                    world.expectTokensShareTheirSession();
+                    expect(world.failures).toStrictEqual([]);
                 },
             ),
             { seed: 20_261_117, numRuns: 5000 },

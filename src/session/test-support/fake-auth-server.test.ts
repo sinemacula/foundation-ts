@@ -309,6 +309,43 @@ describe('FakeAuthServer', () => {
         });
     });
 
+    describe('step-up', () => {
+        it('issues an access token for the bearer session, leaving its rotation and the cookie jar alone', async () => {
+            const { server, api, advance } = harness({ transport: 'cookie' });
+
+            await signIn(api, ALICE);
+
+            const rotated = await rotate(api, null);
+
+            await signIn(server.api({ accessToken: () => null }), BOB);
+            advance(1000);
+
+            const sessions = server.sessions();
+            const issued = server.stepUp(rotated.accessToken);
+
+            expect(issued).toStrictEqual({ accessToken: 'access-s1-9', expiresAtEpochMs: 1_901_000 });
+            expect(server.sessionOf(issued.accessToken)?.id).toBe('s1');
+            expect(server.sessions()).toStrictEqual(sessions);
+            expect(server.cookie).toBe('refresh-s6-7');
+            expect(server.requests.map(request => request.operation)).toStrictEqual(['login', 'refresh', 'login']);
+        });
+
+        it('refuses a bearer that belongs to no live session with a 401', async () => {
+            const { server, api, advance } = harness({ accessTtlMs: 1000 });
+            const expired = await signIn(api, ALICE);
+
+            advance(1000);
+
+            const revoked = await signIn(api, BOB);
+
+            await api.logout(revoked);
+
+            for (const token of [null, 'unknown', expired.accessToken, revoked.accessToken]) {
+                expect(() => server.stepUp(token)).toThrow(expect.objectContaining({ name: 'HttpError', status: 401 }));
+            }
+        });
+    });
+
     it('refuses a body refresh without a token as an ordinary rejection', async () => {
         const { api } = harness();
         const result = await api.refresh(null);

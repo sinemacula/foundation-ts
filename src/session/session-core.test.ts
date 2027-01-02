@@ -10,7 +10,7 @@ import { describe, expect, it } from 'vitest';
 import { HttpError, NetworkError } from '../http/http-error';
 import { InProcessSessionLock } from './in-process-session-lock';
 import type { PasswordCredentials, SessionApi, SessionDevice } from './session-api';
-import type { SessionCoreContext } from './session-core';
+import type { AccessTokenReplacement, SessionCoreContext } from './session-core';
 import {
     clearSession,
     createInitialSessionState,
@@ -19,6 +19,7 @@ import {
     logoutSession,
     refreshSession,
     rehydrateSessionUser,
+    replaceAccessToken,
     sessionIdentity,
 } from './session-core';
 import { SessionError } from './session-error';
@@ -423,6 +424,46 @@ function tokensOf(state: SessionState): Record<string, unknown> {
         accessToken: state.accessToken,
         refreshToken: state.refreshToken,
         expiresAtEpochMs: state.expiresAtEpochMs,
+    };
+}
+
+/**
+ * Build a replacement of the access token of the session the state holds now.
+ */
+function stepUp(state: SessionState, expiresAtEpochMs: number | null = 2000): AccessTokenReplacement {
+    return { session: sessionIdentity(state), accessToken: 'stepped', expiresAtEpochMs };
+}
+
+/**
+ * Build the persisted session a replacement writes under the held lineage.
+ *
+ * @param refreshToken - the refresh token written alongside the new access
+ * token
+ */
+function steppedUp(refreshToken: string | null): PersistedSession {
+    return { lineage: HELD, tokens: { accessToken: 'stepped', refreshToken, expiresAtEpochMs: 2000 } };
+}
+
+/**
+ * Wrap a persistence so another context persists each queued write just before
+ * the next conditional save lands.
+ *
+ * @param writes - the tokens written under the held lineage, or null for a
+ * clear
+ */
+function racedBy(persistence: FakePersistence, writes: Array<SessionTokens | null>): SessionPersistence {
+    return {
+        load: () => persistence.load(),
+        clearIf: expected => persistence.clearIf(expected),
+        saveIf: (expected, session) => {
+            const write = writes.shift();
+
+            if (write !== undefined) {
+                persistence.write(write, HELD);
+            }
+
+            return persistence.saveIf(expected, session);
+        },
     };
 }
 
@@ -1817,6 +1858,376 @@ describe('refreshSession', () => {
     });
 });
 
+describe('replaceAccessToken', () => {
+    it('persists the new access token and expiry with the held refresh token, keeping the user and identity', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const exchangeLock = new CountingLock();
+        const identity = sessionIdentity(state);
+
+        await expect(replaceAccessToken(state, { ...context, exchangeLock }, stepUp(state))).resolves.toStrictEqual({
+            kind: 'replaced',
+        });
+        expect(state).toStrictEqual({ ...steppedUp('refresh-a').tokens, user: ALICE });
+        expect(sessionIdentity(state)).toBe(identity);
+        expect(persistence.operations).toStrictEqual(['save@1:stepped']);
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: steppedUp('refresh-a') });
+        expect(exchangeLock.runs).toBe(1);
+        expect(api.calls).toStrictEqual([]);
+    });
+
+    it('replaces the token of a session with no refresh token and no expiry', async () => {
+        const { state, persistence, context } = await signedIn(tokens('a', { refreshToken: null }));
+
+        await expect(replaceAccessToken(state, context, stepUp(state, null))).resolves.toStrictEqual({
+            kind: 'replaced',
+        });
+        expect(state).toStrictEqual({
+            accessToken: 'stepped',
+            refreshToken: null,
+            expiresAtEpochMs: null,
+            user: ALICE,
+        });
+        expect(persistence.snapshot.session?.tokens).toStrictEqual(tokensOf(state));
+    });
+
+    it.each<[string, (fixture: Fixture) => Promise<AccessTokenReplacement>]>([
+        ['no session named', async ({ state }) => ({ ...stepUp(state), session: null })],
+        [
+            'a session a sign-in replaced',
+            async ({ state, api, context }) => {
+                const replacement = stepUp(state);
+                api.logins.push({ kind: 'authenticated', tokens: tokens('b') });
+                api.users.push(BOB);
+                await loginWithCredentials(state, context, CREDENTIALS);
+
+                return replacement;
+            },
+        ],
+        [
+            'a session signed out',
+            async ({ state, context }) => {
+                const replacement = stepUp(state);
+                await logoutSession(state, context);
+
+                return replacement;
+            },
+        ],
+        [
+            'a session replaced by adopting a sign-in from another context',
+            async ({ state, persistence, context }) => {
+                const replacement = stepUp(state);
+                persistence.write(tokens('b'));
+                await hydrateSession(state, context);
+
+                return replacement;
+            },
+        ],
+    ])('is superseded, without the lock or a write, for %s', async (_label, prepare) => {
+        const built = await signedIn(tokens('a'));
+        const replacement = await prepare(built);
+        const held = { ...built.state };
+        const exchangeLock = new CountingLock();
+        built.persistence.operations.length = 0;
+
+        await expect(
+            replaceAccessToken(built.state, { ...built.context, exchangeLock }, replacement),
+        ).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(built.state).toStrictEqual(held);
+        expect(built.persistence.operations).toStrictEqual([]);
+        expect(exchangeLock.runs).toBe(0);
+    });
+
+    it('is superseded while the state holds no session', async () => {
+        const { state, persistence, context } = fixture();
+
+        await expect(replaceAccessToken(state, context, stepUp(state))).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(state).toStrictEqual(createInitialSessionState());
+        expect(persistence.operations).toStrictEqual([]);
+    });
+
+    it('is superseded without a write when a clear lands while it waits on the exchange lock', async () => {
+        const { state, persistence, context } = await signedIn(tokens('a'));
+        const exchangeLock = new InProcessSessionLock();
+        const locked = { ...context, exchangeLock };
+        const gate = deferred<undefined>();
+        const holding = exchangeLock.run(() => gate.promise);
+
+        const replacing = replaceAccessToken(state, locked, stepUp(state));
+
+        await flush();
+        await clearSession(state, locked);
+        gate.resolve(undefined);
+        await holding;
+
+        await expect(replacing).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(persistence.operations).toStrictEqual(['clear@1']);
+        expect(state).toStrictEqual(createInitialSessionState());
+    });
+
+    it('is superseded without a write by a sign-in that lands while it waits on the exchange lock', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const login = deferred<LoginResult>();
+        api.logins.push(login.promise);
+        api.users.push(BOB);
+
+        const signingIn = loginWithCredentials(state, context, CREDENTIALS);
+
+        await flush();
+        const replacing = replaceAccessToken(state, context, stepUp(state));
+
+        login.resolve({ kind: 'authenticated', tokens: tokens('b') });
+        await signingIn;
+
+        await expect(replacing).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(persistence.operations).toStrictEqual(['save@1:access-b']);
+        expect(state).toStrictEqual({ ...tokens('b'), user: BOB });
+    });
+
+    it('waits for a refresh in flight and keeps the refresh token it rotated', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const response = deferred<RefreshResult>();
+        api.refreshes.push(response.promise, { kind: 'refreshed', tokens: tokens('c') });
+
+        const refreshing = refreshSession(state, context);
+
+        await flush();
+        const replacing = replaceAccessToken(state, context, stepUp(state));
+
+        response.resolve({ kind: 'refreshed', tokens: tokens('b') });
+
+        await expect(refreshing).resolves.toStrictEqual({ kind: 'refreshed' });
+        await expect(replacing).resolves.toStrictEqual({ kind: 'replaced' });
+        expect(state).toStrictEqual({ ...steppedUp('refresh-b').tokens, user: ALICE });
+        expect(persistence.operations).toStrictEqual(['load', 'save@1:access-b', 'save@2:stepped']);
+
+        await expect(refreshSession(state, context)).resolves.toStrictEqual({ kind: 'refreshed' });
+        expect(api.refreshCalls).toStrictEqual(['refresh-a', 'refresh-b']);
+    });
+
+    it('lets a refresh queued behind it take the new token without a request', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const gate = deferred<undefined>();
+        persistence.saveGate = gate.promise;
+
+        const replacing = replaceAccessToken(state, context, stepUp(state));
+
+        await flush();
+        const refreshing = refreshSession(state, context);
+
+        gate.resolve(undefined);
+
+        await expect(replacing).resolves.toStrictEqual({ kind: 'replaced' });
+        await expect(refreshing).resolves.toStrictEqual({ kind: 'refreshed' });
+        expect(api.calls).toStrictEqual([]);
+        expect(state).toStrictEqual({ ...steppedUp('refresh-a').tokens, user: ALICE });
+        expect(persistence.operations).toStrictEqual(['save@1:stepped', 'load']);
+    });
+
+    it('lets a later refresh ask the server with the refresh token it kept', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        api.refreshes.push({ kind: 'refreshed', tokens: tokens('b') });
+
+        await replaceAccessToken(state, context, stepUp(state));
+
+        await expect(refreshSession(state, context)).resolves.toStrictEqual({ kind: 'refreshed' });
+        expect(api.refreshCalls).toStrictEqual(['refresh-a']);
+        expect(persistence.operations).toStrictEqual(['save@1:stepped', 'load', 'save@2:access-b']);
+        expect(state).toStrictEqual({ ...tokens('b'), user: ALICE });
+    });
+
+    it.each([
+        ['another rotation', tokens('b')],
+        [
+            'a rotation carrying the same access token with another expiry',
+            tokens('b', { accessToken: 'stepped', expiresAtEpochMs: 5000 }),
+        ],
+    ])(
+        'writes again over %s of the session another context persisted, keeping its refresh token',
+        async (_label, written) => {
+            const { state, persistence, context } = await signedIn(tokens('a'));
+            persistence.write(written, HELD);
+
+            await expect(replaceAccessToken(state, context, stepUp(state))).resolves.toStrictEqual({
+                kind: 'replaced',
+            });
+            expect(persistence.operations).toStrictEqual(['save@1:stepped', 'save@2:stepped']);
+            expect(persistence.snapshot).toStrictEqual({ revision: 3, session: steppedUp('refresh-b') });
+            expect(state).toStrictEqual({ ...steppedUp('refresh-b').tokens, user: ALICE });
+        },
+    );
+
+    it('writes again while other contexts keep persisting rotations first', async () => {
+        const { state, persistence, context } = await signedIn(tokens('a'));
+        const raced = { ...context, persistence: racedBy(persistence, [tokens('b'), tokens('c')]) };
+
+        await expect(replaceAccessToken(state, raced, stepUp(state))).resolves.toStrictEqual({ kind: 'replaced' });
+        expect(persistence.operations).toStrictEqual(['save@1:stepped', 'save@2:stepped', 'save@3:stepped']);
+        expect(persistence.snapshot).toStrictEqual({ revision: 4, session: steppedUp('refresh-c') });
+        expect(state).toStrictEqual({ ...steppedUp('refresh-c').tokens, user: ALICE });
+    });
+
+    it('is superseded by a clear found after adopting a rotation from another context', async () => {
+        const { state, persistence, context } = await signedIn(tokens('a'));
+        const raced = { ...context, persistence: racedBy(persistence, [tokens('b'), null]) };
+
+        await expect(replaceAccessToken(state, raced, stepUp(state))).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(persistence.operations).toStrictEqual(['save@1:stepped', 'save@2:stepped']);
+        expect(persistence.snapshot).toStrictEqual({ revision: 3, session: null });
+        expect(state).toStrictEqual(createInitialSessionState());
+    });
+
+    it.each<[string, SessionSnapshot, SessionState]>([
+        [
+            'a sign-in in another context',
+            { revision: 2, session: persisted('b', OTHER) },
+            { ...tokens('b'), user: null },
+        ],
+        ['a clear in another context', { revision: 2, session: null }, createInitialSessionState()],
+        ['a reset to a lower revision', { revision: 0, session: persisted('b') }, createInitialSessionState()],
+        [
+            'a reset to the same revision under another sign-in',
+            { revision: 1, session: persisted('b', OTHER) },
+            { ...tokens('b'), user: null },
+        ],
+    ])('is superseded by %s found on writing, never restoring the session', async (_label, snapshot, expected) => {
+        const { state, persistence, context } = await signedIn(tokens('a'));
+        persistence.snapshot = snapshot;
+
+        await expect(replaceAccessToken(state, context, stepUp(state))).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(persistence.operations).toStrictEqual(['save@1:stepped']);
+        expect(persistence.snapshot).toStrictEqual(snapshot);
+        expect(state).toStrictEqual(expected);
+    });
+
+    it.each([
+        ['clear', clearSession, ['save@1:stepped', 'clear@2']],
+        ['sign-out', logoutSession, ['save@1:stepped', 'clear@2', 'load']],
+    ])(
+        'is superseded by a %s while it persists, which clears the revision it wrote',
+        async (_label, transition, operations) => {
+            const { state, persistence, context } = await signedIn(tokens('a'));
+            const gate = deferred<undefined>();
+            persistence.saveGate = gate.promise;
+
+            const replacing = replaceAccessToken(state, context, stepUp(state));
+
+            await flush();
+            const clearing = transition(state, context);
+
+            gate.resolve(undefined);
+            await clearing;
+
+            await expect(replacing).resolves.toStrictEqual({ kind: 'superseded' });
+            expect(persistence.operations).toStrictEqual(operations);
+            expect(persistence.snapshot).toStrictEqual({ revision: 3, session: null });
+            expect(state).toStrictEqual(createInitialSessionState());
+        },
+    );
+
+    it('persists a rotated pair left unsaved along with the new token', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        api.refreshes.push({ kind: 'refreshed', tokens: tokens('b') });
+        persistence.saveFailure = new Error('quota');
+        await refreshSession(state, context);
+
+        await expect(replaceAccessToken(state, context, stepUp(state))).resolves.toStrictEqual({ kind: 'replaced' });
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: steppedUp('refresh-b') });
+
+        await hydrateSession(state, context);
+
+        expect(persistence.operations.at(-1)).toBe('load');
+    });
+
+    it('keeps a token it cannot persist and reports the failure', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const failure = new Error('quota');
+        persistence.saveFailure = failure;
+
+        await expect(replaceAccessToken(state, context, stepUp(state))).resolves.toStrictEqual({
+            kind: 'failed',
+            error: failure,
+        });
+        expect(state).toStrictEqual({ ...steppedUp('refresh-a').tokens, user: ALICE });
+        expect(persistence.snapshot).toStrictEqual({ revision: 1, session: persisted('a') });
+        expect(api.calls).toStrictEqual([]);
+    });
+
+    it('lets the next refresh persist a token it could not, before asking the server', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        api.refreshes.push({ kind: 'refreshed', tokens: tokens('b') });
+        persistence.saveFailure = new Error('quota');
+        await replaceAccessToken(state, context, stepUp(state));
+
+        await expect(refreshSession(state, context)).resolves.toStrictEqual({ kind: 'refreshed' });
+        expect(persistence.operations).toStrictEqual(['save@1:stepped', 'save@1:stepped', 'save@2:access-b']);
+        expect(api.refreshCalls).toStrictEqual(['refresh-a']);
+    });
+
+    it('lets the next hydration persist a token it could not', async () => {
+        const { state, persistence, context } = await signedIn(tokens('a'));
+        persistence.saveFailure = new Error('quota');
+        await replaceAccessToken(state, context, stepUp(state));
+
+        await hydrateSession(state, context);
+
+        expect(persistence.operations).toStrictEqual(['save@1:stepped', 'save@1:stepped']);
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: steppedUp('refresh-a') });
+        expect(state).toStrictEqual({ ...steppedUp('refresh-a').tokens, user: ALICE });
+    });
+
+    it('is superseded by a clear while a failed persist settles, leaving nothing unsaved', async () => {
+        const { state, persistence, context } = await signedIn(tokens('a'));
+        const gate = deferred<undefined>();
+        persistence.saveGate = gate.promise;
+        persistence.saveFailure = new Error('quota');
+
+        const replacing = replaceAccessToken(state, context, stepUp(state));
+
+        await flush();
+        const clearing = clearSession(state, context);
+
+        gate.resolve(undefined);
+        await clearing;
+
+        await expect(replacing).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(state).toStrictEqual(createInitialSessionState());
+
+        await hydrateSession(state, context);
+
+        expect(persistence.operations).toStrictEqual(['save@1:stepped', 'clear@1', 'load']);
+    });
+
+    it('reports a rejected exchange lock as a failure, changing nothing', async () => {
+        const { state, persistence, context } = await signedIn(tokens('a'));
+        const failure = new Error('lock unavailable');
+
+        await expect(
+            replaceAccessToken(
+                state,
+                { ...context, exchangeLock: { run: () => Promise.reject(failure) } },
+                stepUp(state),
+            ),
+        ).resolves.toStrictEqual({ kind: 'failed', error: failure });
+        expect(state).toStrictEqual({ ...tokens('a'), user: ALICE });
+        expect(persistence.operations).toStrictEqual([]);
+    });
+
+    it('keeps the user a fetch in flight loads', async () => {
+        const { state, api, context } = await signedIn(tokens('a'));
+        const user = deferred<SessionUser>();
+        state.user = null;
+        api.users.push(user.promise);
+
+        const rehydrating = rehydrateSessionUser(state, context);
+
+        await replaceAccessToken(state, context, stepUp(state));
+        user.resolve(ALICE);
+        await rehydrating;
+
+        expect(state).toStrictEqual({ ...steppedUp('refresh-a').tokens, user: ALICE });
+    });
+});
+
 describe('logoutSession', () => {
     it('clears the session, then signs it out server-side with its captured tokens', async () => {
         const { state, api, persistence, context } = await signedIn(tokens('a'));
@@ -2333,6 +2744,8 @@ describe('type contract', () => {
             clearSession(state, context),
             // @ts-expect-error the context's users lack the state's role
             rehydrateSessionUser(state, context),
+            // @ts-expect-error the context's users lack the state's role
+            replaceAccessToken(state, context, stepUp(fixture().state)),
         ];
 
         expect(transitions).toBeTypeOf('function');
@@ -2350,6 +2763,7 @@ describe('type contract', () => {
             hydrateSession(state, context),
             loginWithCredentials(state, context, CREDENTIALS),
             refreshSession(state, context),
+            replaceAccessToken(state, context, stepUp(fixture().state)),
         ];
 
         expect(transitions).toBeTypeOf('function');
