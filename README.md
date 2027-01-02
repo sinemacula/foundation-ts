@@ -157,6 +157,29 @@ Let one layer retry, since stacked retries multiply. TanStack Query retries a fa
 with two client retries one failing GET makes up to twelve requests: set its `retry: false`. Unlike TanStack Query, the
 client does not pause retries while offline.
 
+### Request language
+
+`createAcceptLanguageInterceptor` (`http/accept-language-interceptor`) sends the application's locale as
+`Accept-Language`, so an API that translates its messages can answer in the language on screen rather than the browser's
+or the platform's. Kernels opt in by adding it to the preset interceptors; it reads the provider each time a request
+goes out, so a locale change applies to the next request.
+
+```ts
+const acceptLanguage = createAcceptLanguageInterceptor({ getLocale: () => activeLocale() });
+
+const core = await bootFoundationCore(
+    { ...options, http: { ...options.http, interceptors: [...(options.http?.interceptors ?? []), acceptLanguage] } },
+    { fetchFn },
+);
+```
+
+A request that already carries `Accept-Language`, from its own headers or the client's defaults, keeps it. While the
+provider returns `null` or anything but a single basic language range other than `*`, the header is left to the
+platform. The value is a preference: it goes out as returned, without a fallback list, and the server chooses the
+language. `Accept-Language` is a CORS-safelisted request header while its value is at most 128 bytes of
+`0-9 A-Z a-z space * , - . ; =`, so on its own it adds no preflight. Cacheable responses selected by it should carry
+`Vary: Accept-Language`.
+
 ### Querying
 
 `ApiQuery` speaks the `sinemacula/laravel-api-toolkit` query grammar. It is immutable: every call returns a new
@@ -196,8 +219,12 @@ const query = ApiQuery.create()
   is not a positive integer throw a `QueryError`.
 - `ResourceClient` percent-encodes each `/`-separated id segment and rejects an id with an empty, `.` or `..` segment
   before sending a request.
-- `ResourceClient.list` returns the mapped `items`, `meta` (`{ mode: 'length-aware', total, count, hasMore }`,
-  `{ mode: 'cursor', hasMore }`, or `null`), the pagination `links`, and `nextCursor` / `prevCursor` read from them.
+- `ResourceClient.list` returns the mapped `items`, `meta`
+  (`{ mode: 'length-aware', total, totalCapped, count, hasMore }`, `{ mode: 'cursor', hasMore }`, or `null`), the
+  pagination `links`, and `nextCursor` / `prevCursor` read from them.
+- `totalCapped` is true when more items match than `total` reports: offset pages stop at the toolkit's offset cap, so
+  show `total` as a lower bound, such as `10,000+`, and page the whole set with `useCursorPagination()` and
+  `cursor(nextCursor)`. An omitted `total_capped` reads as false for older servers; a non-boolean one makes `meta` null.
 
 The toolkit enforces cost caps server-side and answers a request over one with a 422. The defaults are: `limit` 100,
 3 order keys, 5 aggregates, an offset of 500000 rows, 500 `$in` items, 100 filter nodes, a filter depth of 3, and

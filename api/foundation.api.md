@@ -500,6 +500,18 @@ export declare function describeFeatureFlagsContract(harness: FeatureFlagsContra
 export {};
 ```
 
+## dist/http/accept-language-interceptor.d.ts
+
+Exported as `@sinemacula/foundation/http/accept-language-interceptor`.
+
+```ts
+import type { RequestInterceptor } from "./http-client.js";
+export interface LocaleProvider {
+    getLocale(): string | null;
+}
+export declare function createAcceptLanguageInterceptor(provider: LocaleProvider): RequestInterceptor;
+```
+
 ## dist/http/bearer-token-interceptor.d.ts
 
 Exported as `@sinemacula/foundation/http/bearer-token-interceptor`.
@@ -976,6 +988,7 @@ export type ResourceMapper<Value> = (raw: RawRecord) => Value;
 export interface LengthAwarePaginationMeta {
     readonly mode: "length-aware";
     readonly total: number;
+    readonly totalCapped: boolean;
     readonly count: number;
     readonly hasMore: boolean;
 }
