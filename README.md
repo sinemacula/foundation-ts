@@ -314,17 +314,20 @@ response-error handler ignores like any 401. `readStepUpChallenge(error)` from
 null for any other failure. A cross-origin API must list `WWW-Authenticate` in `Access-Control-Expose-Headers`, or the
 browser hides the challenge and the 401 is treated as an expired token.
 
-Confirming the person is the application's job. Read `sessionIdentity(state)` before sending the confirmation
-request, then pass it to `replaceAccessToken` with the access token and expiry the confirmation issued. The held
-refresh token is always kept, so the confirmation must leave the refresh credential unchanged. Send the confirmation
-through the client without an explicit `Authorization` header, which a 401 retry keeps, so a token that expired while
-the person typed is still refreshed. The outcome is `replaced`; `superseded` when the session was signed out or
-replaced meanwhile, and the token discarded; or `failed` when the exchange lock failed or the token could not be
-persisted, in which case it may still be in state, unsaved, until the next hydration or refresh persists it. The client
-does not retry the refused request; send it again once the token is replaced.
+Confirming the person is the application's job. Read `sessionIdentity(state)` before sending the request the API may
+refuse, not after the refusal, which can arrive once another session is held; then pass it to `replaceAccessToken` with
+the access token and expiry the confirmation issued. The held refresh token is always kept, so the confirmation must
+leave the refresh credential unchanged. Send the confirmation through the client without an explicit `Authorization`
+header, which a 401 retry keeps, so a token that expired while the person typed is still refreshed. The outcome is
+`replaced`; `superseded` when the session was signed out or replaced meanwhile, and the token discarded; or `failed`
+when the exchange lock failed or the token could not be persisted, in which case it may still be in state, unsaved,
+until the next hydration or refresh persists it. The client does not retry the refused request; send it again once the
+token is replaced.
 
 ```ts
 async function pay(payment: Payment): Promise<void> {
+    const session = sessionIdentity(state);
+
     try {
         await api().post('payments', payment);
     } catch (error) {
@@ -334,12 +337,11 @@ async function pay(payment: Payment): Promise<void> {
             throw error;
         }
 
-        const session = sessionIdentity(state);
         const { accessToken, expiresAtEpochMs } = await confirmIdentity(challenge);
         const outcome = await replaceAccessToken(state, context, { session, accessToken, expiresAtEpochMs });
 
         if (outcome.kind === 'superseded') {
-            throw new Error('The session changed while the person confirmed who they are.');
+            throw new Error('The session changed before the payment was confirmed.');
         }
 
         if (outcome.kind === 'failed') {

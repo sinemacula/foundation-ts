@@ -725,6 +725,31 @@ describe('session and HTTP client wiring', () => {
         expect(harness.state.accessToken).not.toBe(issued.accessToken);
     });
 
+    it('refuses a step-up for a request whose session a sign-in replaced while it was in flight', async () => {
+        const harness = createHarness();
+
+        await harness.signIn(ALICE);
+
+        const identity = sessionIdentity(harness.state);
+        const release = harness.hold('/payments');
+
+        harness.failNext('/payments', 401, { 'WWW-Authenticate': STEP_UP });
+
+        const paying = harness.get('/payments').catch((error: unknown) => error);
+
+        await harness.signIn(BOB);
+        release();
+
+        expect(readStepUpChallenge(await paying)).not.toBeNull();
+
+        const issued = harness.server.stepUp(harness.state.accessToken);
+        const held = { ...harness.state };
+
+        await expect(harness.replace({ session: identity, ...issued })).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(harness.state).toStrictEqual(held);
+        expect(harness.served('refresh')).toBe(0);
+    });
+
     it('cancels a bound retry approved just before the session is replaced', async () => {
         const harness = createHarness();
         let signingOut: Promise<void> = Promise.resolve();
