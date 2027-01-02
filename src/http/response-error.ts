@@ -19,16 +19,18 @@ const QUERY_COST_NUMBER_FIELDS = ['limit', 'actual'] as const;
  * Map a non-success response onto the error hierarchy, reading the API error
  * envelope (`{error: {status, code, title, detail, meta}}`) when present and
  * the plain `{message, errors}` shape otherwise.
+ *
+ * @param headers - the response headers the error carries
  */
-export function toResponseError(status: number, text: string): HttpError {
+export function toResponseError(status: number, text: string, headers: Readonly<Record<string, string>>): HttpError {
     const payload = parseJsonOrNull(text);
     const envelope = isRecord(payload) ? payload['error'] : null;
 
     if (isRecord(envelope) && typeof envelope['code'] === 'number') {
-        return toEnvelopeError(status, payload, envelope, envelope['code']);
+        return toEnvelopeError(status, payload, envelope, envelope['code'], headers);
     }
 
-    return toPlainError(status, payload);
+    return toPlainError(status, payload, headers);
 }
 
 /**
@@ -38,10 +40,16 @@ export function toResponseError(status: number, text: string): HttpError {
  * @param payload - the whole parsed body
  * @param envelope - the body's `error` object
  */
-function toEnvelopeError(status: number, payload: unknown, envelope: Record<string, unknown>, code: number): HttpError {
+function toEnvelopeError(
+    status: number,
+    payload: unknown,
+    envelope: Record<string, unknown>,
+    code: number,
+    headers: Readonly<Record<string, string>>,
+): HttpError {
     const title = nonEmptyString(envelope['title']);
     const message = nonEmptyString(envelope['detail']) ?? title ?? statusMessage(status);
-    const details: HttpErrorDetails = { code, title };
+    const details: HttpErrorDetails = { code, title, headers };
     const meta = envelope['meta'];
 
     if (code === ApiErrorCode.InvalidInput) {
@@ -65,15 +73,15 @@ function toEnvelopeError(status: number, payload: unknown, envelope: Record<stri
  *
  * @param payload - the parsed body, or null when it is not JSON
  */
-function toPlainError(status: number, payload: unknown): HttpError {
+function toPlainError(status: number, payload: unknown, headers: Readonly<Record<string, string>>): HttpError {
     const message = isRecord(payload) ? nonEmptyString(payload['message']) : null;
     const errors = isRecord(payload) ? toFieldErrors(payload['errors']) : null;
 
     if (status === 422 && errors !== null) {
-        return new HttpValidationError(status, message ?? statusMessage(status), payload, errors);
+        return new HttpValidationError(status, message ?? statusMessage(status), payload, errors, { headers });
     }
 
-    return new HttpError(status, message ?? statusMessage(status), payload);
+    return new HttpError(status, message ?? statusMessage(status), payload, { headers });
 }
 
 /**

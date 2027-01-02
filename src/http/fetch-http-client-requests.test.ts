@@ -8,7 +8,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { FetchHttpClient } from './fetch-http-client';
-import type { HttpRequest } from './http-client';
+import type { HttpRequest, HttpRequestOptions } from './http-client';
 
 /** The fetch call signature, so mock.calls carries a typed tuple. */
 type FetchArgs = [input: Request | string | URL, init?: RequestInit];
@@ -110,6 +110,136 @@ describe('FetchHttpClient - verbs', () => {
 
         expect(lastInit(fetchFn).method).toBe(verb);
         expect(result).toEqual(body);
+    });
+});
+
+describe('FetchHttpClient - send', () => {
+    it.each(['POST', 'PUT', 'PATCH', 'DELETE'] as const)('sends a %s body serialised to JSON', async method => {
+        const fetchFn = makeFetch(async () => jsonResponse({ ok: true }));
+
+        await makeClient(fetchFn).send(method, '/widgets/1', { body: { name: 'Widget' } });
+
+        expect(lastInit(fetchFn)).toMatchObject({ method, body: '{"name":"Widget"}' });
+        expect(lastHeaders(fetchFn)).toStrictEqual({ accept: 'application/json', 'content-type': 'application/json' });
+    });
+
+    it('sends the same request as the wrapper for the same method', async () => {
+        const viaSend = makeFetch(async () => jsonResponse({}));
+        const viaPatch = makeFetch(async () => jsonResponse({}));
+        const options = { query: { page: 2 }, headers: { 'If-Match': 'W/"1"' }, credentials: 'include' } as const;
+
+        await makeClient(viaSend).send('PATCH', '/widgets/1', { ...options, body: { name: 'Widget' } });
+        await makeClient(viaPatch).patch('/widgets/1', { name: 'Widget' }, options);
+
+        expect(viaSend.mock.calls).toStrictEqual(viaPatch.mock.calls);
+        expect(lastHeaders(viaSend)['if-match']).toBe('W/"1"');
+    });
+
+    it.each([
+        ['FormData', formDataWithFile()],
+        ['Blob', new Blob(['binary data'], { type: 'application/octet-stream' })],
+    ])('passes a %s body through unchanged without a content-type', async (_type, body) => {
+        const fetchFn = makeFetch(async () => jsonResponse({ ok: true }));
+
+        await makeClient(fetchFn).send('PUT', '/uploads', { body });
+
+        expect(lastInit(fetchFn).body).toBe(body);
+        expect(Object.keys(lastHeaders(fetchFn))).not.toContain('content-type');
+    });
+
+    it.each(['GET', 'DELETE', 'POST'] as const)('sends a %s without a body when none is given', async method => {
+        const fetchFn = makeFetch(async () => jsonResponse({}));
+
+        await makeClient(fetchFn).send(method, '/widgets', { body: undefined });
+        await makeClient(fetchFn).send(method, '/widgets');
+
+        expect(fetchFn.mock.calls.map(([, init]) => [init?.method, init?.body])).toStrictEqual([
+            [method, undefined],
+            [method, undefined],
+        ]);
+    });
+
+    it('sends a DELETE body, which delete cannot', async () => {
+        const fetchFn = makeFetch(async () => emptyResponse(204));
+
+        await makeClient(fetchFn).send('DELETE', '/widgets', { body: { ids: ['1', '2'] } });
+
+        expect(lastInit(fetchFn).body).toBe('{"ids":["1","2"]}');
+    });
+
+    it.each([
+        ['null', null],
+        ['false', false],
+        ['zero', 0],
+        ['an empty string', ''],
+        ['an object', { name: 'Widget' }],
+    ])('rejects a GET given %s as its body before any interceptor runs', async (_case, body) => {
+        const fetchFn = makeFetch(async () => jsonResponse({}));
+        const interceptor = vi.fn((request: HttpRequest) => request);
+        const onResponseError = vi.fn();
+        const onTransport = vi.fn();
+        const client = makeClient(fetchFn, {
+            requestInterceptors: [interceptor],
+            onResponseError,
+            onTransport,
+            retry: { attempts: 2 },
+        });
+
+        const error = await client.send('GET', '/widgets', { body }).catch((rejection: unknown) => rejection);
+
+        expect(error).toBeInstanceOf(TypeError);
+        expect((error as TypeError).message).toBe('A GET request cannot send a body.');
+        expect(interceptor).not.toHaveBeenCalled();
+        expect(fetchFn).not.toHaveBeenCalled();
+        expect(onResponseError).not.toHaveBeenCalled();
+        expect(onTransport).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        ['get', (client: FetchHttpClient, options: HttpRequestOptions) => client.get('/widgets', options)],
+        ['delete', (client: FetchHttpClient, options: HttpRequestOptions) => client.delete('/widgets', options)],
+        ['download', (client: FetchHttpClient, options: HttpRequestOptions) => client.download('/files/1', options)],
+        [
+            'downloadResponse',
+            (client: FetchHttpClient, options: HttpRequestOptions) => client.downloadResponse('/files/1', options),
+        ],
+    ] as const)('still ignores a body passed in the options of %s', async (_method, invoke) => {
+        const fetchFn = makeFetch(async () => jsonResponse({}));
+        const options = { body: { name: 'Widget' } } as HttpRequestOptions;
+
+        await invoke(makeClient(fetchFn), options);
+
+        expect(lastInit(fetchFn).body).toBeUndefined();
+    });
+
+    it.each([
+        [
+            'post',
+            (client: FetchHttpClient, options: HttpRequestOptions) => client.post('/widgets', 'positional', options),
+        ],
+        [
+            'put',
+            (client: FetchHttpClient, options: HttpRequestOptions) => client.put('/widgets', 'positional', options),
+        ],
+        [
+            'patch',
+            (client: FetchHttpClient, options: HttpRequestOptions) => client.patch('/widgets', 'positional', options),
+        ],
+    ] as const)('sends the positional body of %s over one in its options', async (_method, invoke) => {
+        const fetchFn = makeFetch(async () => jsonResponse({}));
+        const options = { body: 'from options' } as HttpRequestOptions;
+
+        await invoke(makeClient(fetchFn), options);
+
+        expect(lastInit(fetchFn).body).toBe('"positional"');
+    });
+
+    it('asks a downloadResponse for any type while still preferring JSON errors', async () => {
+        const fetchFn = makeFetch(async () => new Response(new Blob(['bytes']), { status: 200 }));
+
+        await makeClient(fetchFn).downloadResponse('/files/1');
+
+        expect(lastHeaders(fetchFn)).toStrictEqual({ accept: 'application/json, */*;q=0.8' });
     });
 });
 

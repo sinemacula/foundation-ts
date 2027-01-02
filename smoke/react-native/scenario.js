@@ -25,6 +25,7 @@ import {
 } from '@sinemacula/foundation/session/session-core';
 import { SessionError } from '@sinemacula/foundation/session/session-error';
 import { MemoryStorage } from '@sinemacula/foundation/storage/memory-storage';
+import { Headers } from 'whatwg-fetch';
 
 const BASE_URL = 'https://api.example.test';
 const SESSION_KEY = 'session';
@@ -70,7 +71,10 @@ function assertEqual(label, actual, expected) {
     }
 }
 
-/** A fetch stub answering ROUTES with minimal JSON responses. */
+/**
+ * A fetch stub answering ROUTES with minimal JSON responses, their headers
+ * built by the polyfill React Native ships.
+ */
 function scriptedFetch(url, init) {
     const route = ROUTES[`${init.method} ${url.slice(BASE_URL.length + 1)}`];
 
@@ -83,7 +87,7 @@ function scriptedFetch(url, init) {
     return Promise.resolve({
         ok: status < 400,
         status,
-        headers: { get: name => (name.toLowerCase() === 'content-type' ? 'application/json' : null) },
+        headers: new Headers({ 'Content-Type': 'application/json' }),
         text: () => Promise.resolve(JSON.stringify(body)),
     });
 }

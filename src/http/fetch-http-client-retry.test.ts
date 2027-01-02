@@ -372,6 +372,90 @@ describe('FetchHttpClient - transient retry', () => {
     });
 });
 
+describe('FetchHttpClient - transient retry through send and downloadResponse', () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+        vi.useRealTimers();
+    });
+
+    /**
+     * Build a fetch stub answering each call with a 503 that names its attempt
+     * in an `x-attempt` header.
+     */
+    function numberedUnavailable(): ReturnType<typeof vi.fn<(...args: FetchArgs) => Promise<Response>>> {
+        let attempt = 0;
+
+        return vi.fn<(...args: FetchArgs) => Promise<Response>>(() => {
+            attempt += 1;
+
+            return Promise.resolve(new Response(null, { status: 503, headers: { 'x-attempt': String(attempt) } }));
+        });
+    }
+
+    it.each([
+        ['send a GET', (client: FetchHttpClient) => client.send('GET', '/items')],
+        ['downloadResponse', (client: FetchHttpClient) => client.downloadResponse('/files/1')],
+    ] as const)('retries a %s and resolves the recovering attempt', async (_case, invoke) => {
+        const fetchFn = vi
+            .fn<(...args: FetchArgs) => Promise<Response>>()
+            .mockResolvedValueOnce(new Response(null, { status: 503, headers: { 'x-attempt': '1' } }))
+            .mockResolvedValueOnce(new Response('{}', { status: 200, headers: { 'x-attempt': '2' } }));
+        const client = makeClient(fetchFn, { retry: { attempts: 2, backoff: fixedBackoff(10) } });
+
+        const pending = invoke(client);
+
+        await vi.advanceTimersByTimeAsync(10);
+
+        const response = await pending;
+
+        expect(fetchFn).toHaveBeenCalledTimes(2);
+        expect(response.status).toBe(200);
+        expect(response.headers['x-attempt']).toBe('2');
+    });
+
+    it.each(['POST', 'PUT', 'PATCH', 'DELETE'] as const)('does not retry a send of a %s', async method => {
+        const fetchFn = numberedUnavailable();
+        const client = makeClient(fetchFn, { retry: { attempts: 2, backoff: fixedBackoff(10) } });
+
+        await expect(client.send(method, '/items', { body: {} })).rejects.toBeInstanceOf(HttpError);
+
+        expect(fetchFn).toHaveBeenCalledOnce();
+    });
+
+    it('rejects with the last attempt and its headers, notified once', async () => {
+        const fetchFn = numberedUnavailable();
+        const onResponseError = vi.fn();
+        const client = makeClient(fetchFn, { retry: { attempts: 2, backoff: fixedBackoff(10) }, onResponseError });
+
+        const pending = rejectionOf(client.send('GET', '/items'), HttpError);
+
+        await vi.advanceTimersByTimeAsync(20);
+
+        const error = await pending;
+
+        expect(fetchFn).toHaveBeenCalledTimes(3);
+        expect(error.headers['x-attempt']).toBe('3');
+        expect(onResponseError).toHaveBeenCalledExactlyOnceWith(error, expect.objectContaining({ method: 'GET' }));
+    });
+
+    it('honours a send opting out of notification after its retries', async () => {
+        const fetchFn = numberedUnavailable();
+        const onResponseError = vi.fn();
+        const client = makeClient(fetchFn, { retry: { attempts: 1, backoff: fixedBackoff(10) }, onResponseError });
+
+        const pending = rejectionOf(client.send('GET', '/items', { notifyOnError: false }), HttpError);
+
+        await vi.advanceTimersByTimeAsync(10);
+        await pending;
+
+        expect(fetchFn).toHaveBeenCalledTimes(2);
+        expect(onResponseError).not.toHaveBeenCalled();
+    });
+});
+
 describe('FetchHttpClient - transient retry with 401 handling', () => {
     beforeEach(() => {
         vi.useFakeTimers();

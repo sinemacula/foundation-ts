@@ -84,7 +84,16 @@ function createHttpClientStub(): HttpClient {
      */
     const fail = (): Promise<never> => Promise.reject(new Error('not implemented'));
 
-    return { get: fail, post: fail, put: fail, patch: fail, delete: fail, download: fail };
+    return {
+        get: fail,
+        post: fail,
+        put: fail,
+        patch: fail,
+        delete: fail,
+        send: fail,
+        download: fail,
+        downloadResponse: fail,
+    };
 }
 
 /** A fetch stub resolving an empty runtime document. */

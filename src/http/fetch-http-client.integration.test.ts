@@ -13,7 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { FetchHttpClient } from './fetch-http-client';
 import type { FetchHttpClientOptions } from './fetch-http-client';
-import { CancelledError, HttpValidationError, NetworkError, TimeoutError } from './http-error';
+import { CancelledError, HttpError, HttpValidationError, NetworkError, TimeoutError } from './http-error';
 
 /** Handles one request to the test server. */
 type Route = (request: IncomingMessage, response: ServerResponse) => void;
@@ -267,5 +267,53 @@ describe('FetchHttpClient over a real socket', { timeout: 10_000 }, () => {
 
         expect(error).toBeInstanceOf(HttpValidationError);
         expect((error as HttpValidationError).errors).toStrictEqual({ email: ['The email field is required.'] });
+    });
+
+    it('reads an entity tag from a GET and sends it back on a PATCH that returns the next one', async () => {
+        const received: (string | undefined)[] = [];
+
+        route = (request, response) => {
+            received.push(request.headers['if-match']);
+            response
+                .writeHead(200, { 'content-type': 'application/json', etag: `W/"${String(received.length)}"` })
+                .end('{"data":{"id":"1"}}');
+        };
+
+        const client = makeClient(createSignal());
+        const read = await client.send('GET', '/widgets/1');
+        const tag = read.headers['etag'] ?? '';
+        const written = await client.send('PATCH', '/widgets/1', {
+            body: { name: 'Widget' },
+            headers: { 'if-match': tag },
+        });
+
+        expect(tag).toBe('W/"1"');
+        expect(received).toStrictEqual([undefined, 'W/"1"']);
+        expect(written.headers['etag']).toBe('W/"2"');
+        expect(written.body).toStrictEqual({ data: { id: '1' } });
+    });
+
+    it('rejects a 429 with its retry-after header', async () => {
+        route = (_request, response) => {
+            response.writeHead(429, { 'content-type': 'application/json', 'retry-after': '120' }).end('{}');
+        };
+
+        const [error] = await failureOf(makeClient(createSignal()).send('GET', '/widgets'), createSignal());
+
+        expect(error).toBeInstanceOf(HttpError);
+        expect((error as HttpError).headers['retry-after']).toBe('120');
+    });
+
+    it('joins a header the server sends twice and omits its cookies', async () => {
+        route = (_request, response) => {
+            response.setHeader('x-trace', ['a', 'b']);
+            response.setHeader('set-cookie', ['session=secret', 'other=secret']);
+            response.writeHead(204).end();
+        };
+
+        const { headers } = await makeClient(createSignal()).send('DELETE', '/widgets/1');
+
+        expect(headers['x-trace']).toBe('a, b');
+        expect(headers).not.toHaveProperty('set-cookie');
     });
 });

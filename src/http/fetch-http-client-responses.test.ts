@@ -8,7 +8,14 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { FetchHttpClient } from './fetch-http-client';
-import { ApiErrorCode, HttpError, HttpValidationError, MaintenanceError, QueryTooExpensiveError } from './http-error';
+import {
+    ApiErrorCode,
+    HttpError,
+    HttpValidationError,
+    MaintenanceError,
+    QueryTooExpensiveError,
+    ResponseParseError,
+} from './http-error';
 
 /** A user body parsed from JSON. */
 interface UserBody {
@@ -39,11 +46,13 @@ function jsonResponse(body: unknown, status = 200, extra: Record<string, string>
 
 /**
  * Build a plain-text response.
+ *
+ * @param extra - additional response headers
  */
-function textResponse(body: string, status = 200): Response {
+function textResponse(body: string, status = 200, extra: Record<string, string> = {}): Response {
     return new Response(body, {
         status,
-        headers: { 'content-type': 'text/plain' },
+        headers: { 'content-type': 'text/plain', ...extra },
     });
 }
 
@@ -99,6 +108,22 @@ async function rejectionOf<E extends Error>(promise: Promise<unknown>, type: Err
  */
 function rejectionFor<E extends Error>(response: Response, type: ErrorType<E>): Promise<E> {
     return rejectionOf(makeClient(makeFetch(async () => response)).get('/fail'), type);
+}
+
+/**
+ * Build a response whose headers expose only `forEach`, as a whatwg-fetch
+ * polyfill's do, delivering each entry in the given order.
+ */
+function forEachOnlyResponse(entries: ReadonlyArray<readonly [string, string]>, body: string, status = 200): Response {
+    const headers = {
+        forEach: (callback: (value: string, name: string) => void) => {
+            for (const [name, value] of entries) {
+                callback(value, name);
+            }
+        },
+    };
+
+    return { ok: status < 300, status, headers, text: async () => body } as unknown as Response;
 }
 
 describe('FetchHttpClient - success response parsing', () => {
@@ -480,5 +505,256 @@ describe('FetchHttpClient - download', () => {
 
         expect(error.status).toBe(404);
         expect(onResponseError).toHaveBeenCalledWith(error, expect.objectContaining({ method: 'GET' }));
+    });
+});
+
+describe('FetchHttpClient - send', () => {
+    it('resolves the status, headers and parsed JSON body', async () => {
+        const fetchFn = makeFetch(async () => jsonResponse({ id: 1, name: 'Alice' }, 201, { ETag: 'W/"1"' }));
+        const client = makeClient(fetchFn);
+
+        const response = await client.send<UserBody>('POST', '/users', { body: { name: 'Alice' } });
+
+        expect(response.status).toBe(201);
+        expect(response.body).toStrictEqual({ id: 1, name: 'Alice' });
+        expect(response.headers).toEqual({ 'content-type': 'application/json', etag: 'W/"1"' });
+    });
+
+    it('resolves the raw text of a non-JSON body', async () => {
+        const fetchFn = makeFetch(async () => textResponse('hello world', 200, { 'x-trace': 'abc' }));
+        const client = makeClient(fetchFn);
+
+        const response = await client.send<string>('GET', '/ping');
+
+        expect(response.body).toBe('hello world');
+        expect(response.headers['x-trace']).toBe('abc');
+    });
+
+    it('resolves an undefined body with the headers of an empty response', async () => {
+        const fetchFn = makeFetch(async () => new Response(null, { status: 204, headers: { ETag: '"2"' } }));
+        const client = makeClient(fetchFn);
+
+        const response = await client.send('DELETE', '/widgets/1');
+
+        expect(response).toStrictEqual({ status: 204, headers: response.headers, body: undefined });
+        expect(response.headers).toEqual({ etag: '"2"' });
+    });
+
+    it('resolves the headers as a frozen record without a prototype', async () => {
+        const client = makeClient(makeFetch(async () => jsonResponse({})));
+
+        const { headers } = await client.send('GET', '/widgets');
+
+        expect(Object.isFrozen(headers)).toBe(true);
+        expect(Object.getPrototypeOf(headers)).toBeNull();
+        expect('constructor' in headers).toBe(false);
+    });
+
+    it('omits set-cookie from the headers', async () => {
+        const client = makeClient(
+            makeFetch(async () => jsonResponse({}, 200, { 'set-cookie': 'session=secret', etag: '"1"' })),
+        );
+
+        const { headers } = await client.send('GET', '/widgets');
+
+        expect(Object.keys(headers)).toStrictEqual(['content-type', 'etag']);
+    });
+
+    it('joins a header the runtime delivers more than once, and reads a headers object with only forEach', async () => {
+        const response = forEachOnlyResponse(
+            [
+                ['Content-Type', 'application/json'],
+                ['X-Trace', 'a'],
+                ['x-trace', 'b'],
+            ],
+            '{"id":1}',
+        );
+        const client = makeClient(makeFetch(async () => response));
+
+        const result = await client.send('GET', '/widgets/1');
+
+        expect(result.body).toStrictEqual({ id: 1 });
+        expect(result.headers).toEqual({ 'content-type': 'application/json', 'x-trace': 'a, b' });
+    });
+
+    it('decodes JSON by the snapshot content type, whatever case the runtime delivers', async () => {
+        const response = forEachOnlyResponse([['Content-Type', 'application/problem+json']], '{"ok":true}');
+        const client = makeClient(makeFetch(async () => response));
+
+        await expect(client.get('/widgets')).resolves.toStrictEqual({ ok: true });
+    });
+
+    it('keeps a www-authenticate header with two challenges and a quoted comma verbatim', async () => {
+        const challenge = 'Bearer realm="api, v2", error="invalid_token", Basic realm="legacy"';
+        const fetchFn = makeFetch(
+            async () => new Response('', { status: 401, headers: { 'WWW-Authenticate': challenge } }),
+        );
+
+        const error = await rejectionOf(makeClient(fetchFn).send('GET', '/secure'), HttpError);
+
+        expect(error.headers['www-authenticate']).toBe(challenge);
+    });
+
+    it('lets a header read failure from a non-Fetch response propagate unclassified and unretried', async () => {
+        const failure = new Error('headers unreadable');
+        const response = {
+            ok: true,
+            status: 200,
+            headers: {
+                forEach: () => {
+                    throw failure;
+                },
+            },
+        } as unknown as Response;
+        const fetchFn = makeFetch(async () => response);
+        const onResponseError = vi.fn();
+        const onTransport = vi.fn();
+        const client = makeClient(fetchFn, { onResponseError, onTransport, retry: { attempts: 2 } });
+
+        await expect(client.send('GET', '/widgets')).rejects.toBe(failure);
+
+        expect(fetchFn).toHaveBeenCalledOnce();
+        expect(onTransport).toHaveBeenCalledExactlyOnceWith(true, expect.objectContaining({ method: 'GET' }));
+        expect(onResponseError).toHaveBeenCalledExactlyOnceWith(failure, expect.objectContaining({ method: 'GET' }));
+    });
+
+    it('notifies nothing for a header read failure when the request opts out', async () => {
+        const response = {
+            ok: true,
+            status: 200,
+            headers: {
+                forEach: () => {
+                    throw new Error('headers unreadable');
+                },
+            },
+        } as unknown as Response;
+        const onResponseError = vi.fn();
+        const client = makeClient(
+            makeFetch(async () => response),
+            { onResponseError },
+        );
+
+        await expect(client.send('GET', '/widgets', { notifyOnError: false })).rejects.toThrow('headers unreadable');
+
+        expect(onResponseError).not.toHaveBeenCalled();
+    });
+});
+
+describe('FetchHttpClient - error response headers', () => {
+    it('carries the headers on a plain HttpError', async () => {
+        const error = await rejectionFor(
+            jsonResponse({ message: 'slow down' }, 429, { 'Retry-After': '120' }),
+            HttpError,
+        );
+
+        expect(error.status).toBe(429);
+        expect(error.headers).toEqual({ 'content-type': 'application/json', 'retry-after': '120' });
+        expect(Object.getPrototypeOf(error.headers)).toBeNull();
+    });
+
+    it('carries the headers on a plain HttpValidationError', async () => {
+        const error = await rejectionFor(
+            jsonResponse({ errors: { name: ['required'] } }, 422, { 'x-trace': 'abc' }),
+            HttpValidationError,
+        );
+
+        expect(error.headers['x-trace']).toBe('abc');
+    });
+
+    it('carries the headers on an HttpError whose body is not JSON', async () => {
+        const response = new Response('<html>error</html>', {
+            status: 502,
+            headers: { 'content-type': 'text/html', 'x-trace': 'abc' },
+        });
+
+        const error = await rejectionFor(response, HttpError);
+
+        expect(error.headers).toEqual({ 'content-type': 'text/html', 'x-trace': 'abc' });
+    });
+
+    it.each([
+        ['an HttpError', 409, { code: 10108, title: 'Conflict' }, HttpError],
+        ['an HttpValidationError', 422, { code: 10106, title: 'Invalid Input' }, HttpValidationError],
+        [
+            'a QueryTooExpensiveError',
+            422,
+            { code: 10201, title: 'Too Expensive', meta: COST_META },
+            QueryTooExpensiveError,
+        ],
+        ['a MaintenanceError', 503, { code: 10200, title: 'Maintenance' }, MaintenanceError],
+    ] as const)('carries the headers on %s built from the envelope', async (_case, status, envelope, type) => {
+        const response = jsonResponse({ error: { status, ...envelope } }, status, { 'Retry-After': '120' });
+
+        const error = await rejectionFor(response, type);
+
+        expect(error.code).toBe(envelope.code);
+        expect(error.headers).toEqual({ 'content-type': 'application/json', 'retry-after': '120' });
+    });
+
+    it('carries the headers on a ResponseParseError', async () => {
+        const response = new Response('<html>oops</html>', {
+            status: 201,
+            headers: { 'content-type': 'application/json', Location: '/widgets/1' },
+        });
+
+        const error = await rejectionOf(
+            makeClient(makeFetch(async () => response)).send('POST', '/widgets', { body: {} }),
+            ResponseParseError,
+        );
+
+        expect(error.status).toBe(201);
+        expect(error.headers).toEqual({ 'content-type': 'application/json', location: '/widgets/1' });
+    });
+});
+
+describe('FetchHttpClient - downloadResponse', () => {
+    it('resolves the status, headers and Blob body', async () => {
+        const fetchFn = makeFetch(
+            async () =>
+                new Response(new Blob(['file bytes']), {
+                    status: 200,
+                    headers: { 'Content-Disposition': 'attachment; filename="report.csv"' },
+                }),
+        );
+        const client = makeClient(fetchFn);
+
+        const response = await client.downloadResponse('/files/1');
+
+        expect(response.status).toBe(200);
+        expect(response.headers['content-disposition']).toBe('attachment; filename="report.csv"');
+        expect(response.body).toBeInstanceOf(Blob);
+        expect(await response.body.text()).toBe('file bytes');
+        expect(fetchFn.mock.calls.at(-1)?.[1]?.method).toBe('GET');
+    });
+
+    it('resolves an empty Blob for an empty body', async () => {
+        const client = makeClient(makeFetch(async () => new Response(null, { status: 200 })));
+
+        const response = await client.downloadResponse('/files/empty');
+
+        expect(response.body).toBeInstanceOf(Blob);
+        expect(response.body.size).toBe(0);
+    });
+
+    it('resolves a Blob for a JSON body rather than decoding it', async () => {
+        const client = makeClient(makeFetch(async () => jsonResponse({ id: 1 })));
+
+        const response = await client.downloadResponse('/files/1');
+
+        expect(await response.body.text()).toBe('{"id":1}');
+    });
+
+    it('rejects a non-ok response with an HttpError carrying its headers', async () => {
+        const onResponseError = vi.fn();
+        const client = makeClient(
+            makeFetch(async () => jsonResponse({ message: 'not found' }, 404, { 'x-trace': 'abc' })),
+            { onResponseError },
+        );
+
+        const error = await rejectionOf(client.downloadResponse('/files/missing'), HttpError);
+
+        expect(error.status).toBe(404);
+        expect(error.headers['x-trace']).toBe('abc');
+        expect(onResponseError).toHaveBeenCalledExactlyOnceWith(error, expect.objectContaining({ method: 'GET' }));
     });
 });

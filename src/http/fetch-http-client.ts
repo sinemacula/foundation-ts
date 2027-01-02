@@ -15,6 +15,8 @@ import type {
     HttpMethod,
     HttpRequest,
     HttpRequestOptions,
+    HttpResponse,
+    HttpSendOptions,
     QueryParameters,
     RequestInterceptor,
     ResponseErrorHandler,
@@ -30,6 +32,7 @@ import {
     TimeoutError,
 } from './http-error';
 import { toResponseError } from './response-error';
+import { toResponseHeaders } from './response-headers';
 
 /**
  * A delay strategy spacing retry attempts, such as an
@@ -46,11 +49,10 @@ export interface RetryBackoff {
 }
 
 /**
- * Opt-in transient-retry policy, applied only to {@link FetchHttpClient.get}
- * and {@link FetchHttpClient.download}. A {@link NetworkError} (including a
- * {@link TimeoutError}) or a 502, 503 or 504 response is retried; a
- * {@link CancelledError} never is, and nor is a {@link MaintenanceError}, since
- * a maintenance window outlasts any backoff.
+ * Opt-in transient-retry policy, applied only to GET requests. A
+ * {@link NetworkError} (including a {@link TimeoutError}) or a 502, 503 or 504
+ * response is retried; a {@link CancelledError} never is, and nor is a
+ * {@link MaintenanceError}, since a maintenance window outlasts any backoff.
  */
 export interface FetchHttpClientRetryOptions {
     /** Number of retries attempted after the first try. Defaults to 2. */
@@ -205,82 +207,79 @@ export class FetchHttpClient implements HttpClient {
      * Send a GET request.
      */
     get<T>(path: string, options?: HttpRequestOptions): Promise<T> {
-        return this.#sendAttempt(
-            {
-                method: 'GET',
-                path,
-                body: undefined,
-                options,
-                shouldRetryUnauthorized: true,
-                idempotent: true,
-                parse: 'json',
-            },
-            0,
-        );
+        return bodyOf(this.#request<T>('GET', path, undefined, options, 'json'));
     }
 
     /**
      * Send a POST request.
      */
     post<T>(path: string, body?: unknown, options?: HttpRequestOptions): Promise<T> {
-        return this.#sendAttempt(
-            { method: 'POST', path, body, options, shouldRetryUnauthorized: true, idempotent: false, parse: 'json' },
-            0,
-        );
+        return bodyOf(this.#request<T>('POST', path, body, options, 'json'));
     }
 
     /**
      * Send a PUT request.
      */
     put<T>(path: string, body?: unknown, options?: HttpRequestOptions): Promise<T> {
-        return this.#sendAttempt(
-            { method: 'PUT', path, body, options, shouldRetryUnauthorized: true, idempotent: false, parse: 'json' },
-            0,
-        );
+        return bodyOf(this.#request<T>('PUT', path, body, options, 'json'));
     }
 
     /**
      * Send a PATCH request.
      */
     patch<T>(path: string, body?: unknown, options?: HttpRequestOptions): Promise<T> {
-        return this.#sendAttempt(
-            { method: 'PATCH', path, body, options, shouldRetryUnauthorized: true, idempotent: false, parse: 'json' },
-            0,
-        );
+        return bodyOf(this.#request<T>('PATCH', path, body, options, 'json'));
     }
 
     /**
      * Send a DELETE request.
      */
     delete<T>(path: string, options?: HttpRequestOptions): Promise<T> {
-        return this.#sendAttempt(
-            {
-                method: 'DELETE',
-                path,
-                body: undefined,
-                options,
-                shouldRetryUnauthorized: true,
-                idempotent: false,
-                parse: 'json',
-            },
-            0,
-        );
+        return bodyOf(this.#request<T>('DELETE', path, undefined, options, 'json'));
+    }
+
+    /**
+     * Send a request and resolve its status, headers and decoded body.
+     */
+    send<T>(method: HttpMethod, path: string, options?: HttpSendOptions): Promise<HttpResponse<T>> {
+        const body = options?.body;
+
+        if (method === 'GET' && body !== undefined) {
+            return Promise.reject(new TypeError('A GET request cannot send a body.'));
+        }
+
+        return this.#request<T>(method, path, body, options, 'json');
     }
 
     /**
      * Download a GET response as a raw Blob.
      */
     download(path: string, options?: HttpRequestOptions): Promise<Blob> {
-        return this.#sendAttempt<Blob>(
-            {
-                method: 'GET',
-                path,
-                body: undefined,
-                options,
-                shouldRetryUnauthorized: true,
-                idempotent: true,
-                parse: 'blob',
-            },
+        return bodyOf(this.#request<Blob>('GET', path, undefined, options, 'blob'));
+    }
+
+    /**
+     * Download a GET response with its status, headers and raw Blob body.
+     */
+    downloadResponse(path: string, options?: HttpRequestOptions): Promise<HttpResponse<Blob>> {
+        return this.#request<Blob>('GET', path, undefined, options, 'blob');
+    }
+
+    /**
+     * Run a public method's request through the shared pipeline, retrying
+     * transient failures only on a GET.
+     *
+     * @param body - the request body, or undefined for none
+     */
+    #request<T>(
+        method: HttpMethod,
+        path: string,
+        body: unknown,
+        options: HttpRequestOptions | undefined,
+        parse: BodyParseMode,
+    ): Promise<HttpResponse<T>> {
+        return this.#sendAttempt<T>(
+            { method, path, body, options, shouldRetryUnauthorized: true, idempotent: method === 'GET', parse },
             0,
         );
     }
@@ -292,7 +291,7 @@ export class FetchHttpClient implements HttpClient {
      *
      * @param attempt - zero-based attempt counter for this call
      */
-    async #sendAttempt<T>(sendRequest: SendRequest, attempt: number): Promise<T> {
+    async #sendAttempt<T>(sendRequest: SendRequest, attempt: number): Promise<HttpResponse<T>> {
         const context: AttemptContext = { request: null, unauthorizedHandled: false };
 
         try {
@@ -307,7 +306,7 @@ export class FetchHttpClient implements HttpClient {
             }
 
             if (context.request !== null && !(error instanceof CancelledError)) {
-                this.#notifyResponseError(error, context.request, sendRequest.options);
+                notifyResponseError(this.#onResponseError, error, context.request, sendRequest.options);
             }
 
             throw error;
@@ -325,7 +324,7 @@ export class FetchHttpClient implements HttpClient {
     async #awaitBackoff(attempt: number, sendRequest: SendRequest, request: HttpRequest | null): Promise<void> {
         const { method, path, options } = sendRequest;
         const delay = clampTimerDelay(this.#retryBackoff.delayFor(attempt));
-        const target = describeRequest(request ?? { method, url: this.#buildUrl(path, options?.query) });
+        const target = describeRequest(request ?? { method, url: buildUrl(this.#baseUrl, path, options?.query) });
 
         await new Promise<void>((resolve, reject) => {
             const timer = setTimeout(() => {
@@ -348,13 +347,13 @@ export class FetchHttpClient implements HttpClient {
      * @param context - records the resolved request for the caller's error
      * notification, and the handler invocation
      */
-    async #dispatchOnce<T>(sendRequest: SendRequest, context: AttemptContext): Promise<T> {
+    async #dispatchOnce<T>(sendRequest: SendRequest, context: AttemptContext): Promise<HttpResponse<T>> {
         const { method, path, body, options, parse } = sendRequest;
 
         const request = await this.#applyInterceptors(
             {
                 method,
-                url: this.#buildUrl(path, options?.query),
+                url: buildUrl(this.#baseUrl, path, options?.query),
                 headers: mergeHeaders({ accept: DEFAULT_ACCEPT[parse] }, this.#defaultHeaders, options?.headers),
                 body,
                 ...(options?.credentials === undefined ? {} : { credentials: options.credentials }),
@@ -379,21 +378,24 @@ export class FetchHttpClient implements HttpClient {
      * Send the request and read its body under one abort scope, so the
      * configured timeout covers the body as well as the headers.
      */
-    async #exchange<T>(request: HttpRequest, sendRequest: SendRequest): Promise<T> {
+    async #exchange<T>(request: HttpRequest, sendRequest: SendRequest): Promise<HttpResponse<T>> {
         throwIfCancelled(request, sendRequest.options?.signal);
 
         const scope = openAbortScope(this.#timeout, sendRequest.options?.signal);
 
         try {
             const response = await this.#dispatch(request, scope);
+            const headers = readHeaders(response);
 
             if (!response.ok) {
                 const text = await this.#readBody(response, request, scope, read => read.text());
 
-                throw toResponseError(response.status, text);
+                throw toResponseError(response.status, text, headers);
             }
 
-            return (await this.#parseResponseBody(response, request, scope, sendRequest.parse)) as T;
+            const body = await this.#parseResponseBody(response, headers, request, scope, sendRequest.parse);
+
+            return { status: response.status, headers, body: body as T };
         } finally {
             scope.dispose();
         }
@@ -436,22 +438,6 @@ export class FetchHttpClient implements HttpClient {
     }
 
     /**
-     * Report a failure to the response-error handler unless the request opted
-     * out.
-     */
-    #notifyResponseError(error: unknown, request: HttpRequest, options: HttpRequestOptions | undefined): void {
-        if (this.#onResponseError === null || options?.notifyOnError === false) {
-            return;
-        }
-
-        try {
-            this.#onResponseError(error, request);
-        } catch {
-            // A misbehaving handler must never mask the original error.
-        }
-    }
-
-    /**
      * Thread the request through every interceptor in registration order,
      * canonicalising the header names each one returns. A caller abort stops
      * the chain at once, and no later interceptor runs.
@@ -486,7 +472,7 @@ export class FetchHttpClient implements HttpClient {
             throw this.#toTransportError(error, request, scope, 'failed without a response');
         }
 
-        this.#observeTransport(true, request);
+        observeTransport(this.#onTransport, true, request);
 
         return response;
     }
@@ -512,9 +498,12 @@ export class FetchHttpClient implements HttpClient {
      * Parse a successful response body: a Blob in blob mode, otherwise the
      * parsed JSON, the raw text of a non-JSON response, or undefined when
      * empty.
+     *
+     * @param headers - the response's header snapshot
      */
     async #parseResponseBody(
         response: Response,
+        headers: Readonly<Record<string, string>>,
         request: HttpRequest,
         scope: AbortScope,
         parse: BodyParseMode,
@@ -529,7 +518,7 @@ export class FetchHttpClient implements HttpClient {
             return undefined;
         }
 
-        if (!isJsonResponse(response)) {
+        if (!isJsonResponse(headers)) {
             return text;
         }
 
@@ -539,7 +528,7 @@ export class FetchHttpClient implements HttpClient {
             throw new ResponseParseError(
                 response.status,
                 `${describeRequest(request)} returned a JSON body that could not be parsed.`,
-                { cause: error },
+                { cause: error, headers },
             );
         }
     }
@@ -557,48 +546,16 @@ export class FetchHttpClient implements HttpClient {
 
         switch (scope.source()) {
             case 'timeout':
-                this.#observeTransport(false, request);
+                observeTransport(this.#onTransport, false, request);
 
                 return new TimeoutError(`${target} timed out after ${String(this.#timeout)}ms.`, { cause: error });
             case 'caller':
                 return cancelledError(request, error);
             case 'none':
-                this.#observeTransport(false, request);
+                observeTransport(this.#onTransport, false, request);
 
                 return new NetworkError(`${target} ${failure}.`, { cause: error });
         }
-    }
-
-    /**
-     * Tell the transport observer of an attempt's outcome, ignoring a throw.
-     */
-    #observeTransport(reachable: boolean, request: HttpRequest): void {
-        try {
-            this.#onTransport(reachable, request);
-        } catch {
-            // An observer must never change the request's outcome.
-        }
-    }
-
-    /**
-     * Join the base URL with a request path and merge in the encoded query
-     * parameters, dropping undefined values. A query already in the path is
-     * kept and extended, and a fragment stays last.
-     *
-     * @param path - the request path, whose leading slashes are trimmed
-     */
-    #buildUrl(path: string, query: QueryParameters | undefined): string {
-        const hashAt = path.indexOf('#');
-        const resource = (hashAt === -1 ? path : path.slice(0, hashAt)).replace(/^\/+/u, '');
-        const fragment = hashAt === -1 ? '' : path.slice(hashAt);
-        const encoded = encodeQuery(
-            Object.entries(query ?? {}).flatMap(([key, value]) =>
-                value === undefined ? [] : [[key, String(value)] as const],
-            ),
-        );
-        const search = encoded === '' ? '' : `${querySeparator(resource)}${encoded}`;
-
-        return `${this.#baseUrl}/${resource}${search}${fragment}`;
     }
 }
 
@@ -654,6 +611,28 @@ function mergeHeaders(...sources: ReadonlyArray<Readonly<Record<string, string>>
 }
 
 /**
+ * Join the base URL with a request path and merge in the encoded query
+ * parameters, dropping undefined values. A query already in the path is kept
+ * and extended, and a fragment stays last.
+ *
+ * @param baseUrl - the normalised base URL, without a trailing slash
+ * @param path - the request path, whose leading slashes are trimmed
+ */
+function buildUrl(baseUrl: string, path: string, query: QueryParameters | undefined): string {
+    const hashAt = path.indexOf('#');
+    const resource = (hashAt === -1 ? path : path.slice(0, hashAt)).replace(/^\/+/u, '');
+    const fragment = hashAt === -1 ? '' : path.slice(hashAt);
+    const encoded = encodeQuery(
+        Object.entries(query ?? {}).flatMap(([key, value]) =>
+            value === undefined ? [] : [[key, String(value)] as const],
+        ),
+    );
+    const search = encoded === '' ? '' : `${querySeparator(resource)}${encoded}`;
+
+    return `${baseUrl}/${resource}${search}${fragment}`;
+}
+
+/**
  * Choose the separator that appends a query to a path that may already carry
  * one.
  */
@@ -674,6 +653,38 @@ async function canRetry(handler: UnauthorizedHandler, request: HttpRequest): Pro
         return await handler(request);
     } catch {
         return false;
+    }
+}
+
+/**
+ * Report a failure to the response-error handler unless none is set or the
+ * request opted out.
+ */
+function notifyResponseError(
+    handler: ResponseErrorHandler | null,
+    error: unknown,
+    request: HttpRequest,
+    options: HttpRequestOptions | undefined,
+): void {
+    if (handler === null || options?.notifyOnError === false) {
+        return;
+    }
+
+    try {
+        handler(error, request);
+    } catch {
+        // A misbehaving handler must never mask the original error.
+    }
+}
+
+/**
+ * Tell the transport observer of an attempt's outcome, ignoring a throw.
+ */
+function observeTransport(observer: TransportObserver, reachable: boolean, request: HttpRequest): void {
+    try {
+        observer(reachable, request);
+    } catch {
+        // An observer must never change the request's outcome.
     }
 }
 
@@ -728,8 +739,28 @@ function isTransientError(error: unknown): boolean {
 }
 
 /**
- * Determine whether a response declares a JSON content type.
+ * Determine whether a response's headers declare a JSON content type.
  */
-function isJsonResponse(response: Response): boolean {
-    return (response.headers.get('content-type') ?? '').includes('json');
+function isJsonResponse(headers: Readonly<Record<string, string>>): boolean {
+    return (headers['content-type'] ?? '').includes('json');
+}
+
+/**
+ * Snapshot a response's headers once, in the order the runtime enumerates them.
+ */
+function readHeaders(response: Response): Readonly<Record<string, string>> {
+    const entries: Array<readonly [string, string]> = [];
+
+    response.headers.forEach((value, name) => {
+        entries.push([name, value]);
+    });
+
+    return toResponseHeaders(entries);
+}
+
+/**
+ * Resolve the body of a pending response.
+ */
+async function bodyOf<T>(response: Promise<HttpResponse<T>>): Promise<T> {
+    return (await response).body;
 }

@@ -79,6 +79,38 @@ load within `timeout` (default 5000 ms). A 404 counts as empty, an invalid `time
 any other failure rejects with a `RuntimeEnvironmentError`. The installed services are then available through
 `@sinemacula/foundation/app/services`.
 
+### HTTP responses
+
+The `HttpClient` verbs resolve only the decoded body. `send(method, path, { body, ...options })` and
+`downloadResponse(path, options)` resolve `{ status, headers, body }` through the same interceptors, refresh, timeout,
+cancellation, retry and error notification. `send` can give a DELETE a body, which `delete` cannot, and rejects a GET
+given any body but `undefined` with a `TypeError` before any interceptor runs. Only `downloadResponse` decodes a Blob.
+
+Headers are a frozen record keyed by lower-case name, so look them up as `headers['etag']`. A name repeated in the
+response has its values joined with a comma and a space, and `set-cookie` and `set-cookie2` are omitted. `HttpError` and
+`ResponseParseError` carry the same record, as in `error.headers['retry-after']`. A 304 is not a success: it rejects as
+an `HttpError`, so pass `notifyOnError: false` on a conditional GET to keep it from the response-error handler.
+
+Browsers expose a cross-origin response's headers beyond the CORS-safelisted ones only when the API lists them in
+`Access-Control-Expose-Headers`, by name for a credentialed request, where `*` does not apply. A request header such as
+`If-Match` must also be allowed by the preflight.
+
+When the API's contract calls for returning an entity tag, send it exactly as received, quotes and any `W/` prefix
+included; never strip or rebuild it. For an API that takes its tags back in `If-Match`:
+
+```ts
+const read = await api().send('GET', 'widgets/1');
+const widget = unwrapItem(read.body, toWidget);
+const tag = read.headers['etag'];
+
+if (tag === undefined) {
+    throw new Error('The widget was served without an entity tag.');
+}
+
+const written = await api().send('PATCH', 'widgets/1', { body: { name: 'Renamed' }, headers: { 'if-match': tag } });
+const nextTag = written.headers['etag'];
+```
+
 ### Querying
 
 `ApiQuery` speaks the `sinemacula/laravel-api-toolkit` query grammar. It is immutable: every call returns a new
