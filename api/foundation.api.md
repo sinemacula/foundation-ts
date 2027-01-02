@@ -943,6 +943,7 @@ export type ResourceMapper<Value> = (raw: RawRecord) => Value;
 export interface LengthAwarePaginationMeta {
     readonly mode: "length-aware";
     readonly total: number;
+    readonly totalCapped: boolean;
     readonly count: number;
     readonly hasMore: boolean;
 }
