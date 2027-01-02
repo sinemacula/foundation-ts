@@ -29,6 +29,7 @@ import type {
     AccessTokenReplacementOutcome,
     LoginOutcome,
     LoginResult,
+    PendingAuthentication,
     RefreshOutcome,
     RefreshResult,
 } from './session-outcomes';
@@ -48,12 +49,16 @@ import type { SessionUser } from './session-user';
 /**
  * The route-free context slice the session-core transitions consume.
  */
-export interface SessionCoreContext<U extends SessionUser = SessionUser, C = PasswordCredentials> {
+export interface SessionCoreContext<
+    U extends SessionUser = SessionUser,
+    C = PasswordCredentials,
+    P extends PendingAuthentication = PendingAuthentication,
+> {
     /** The asynchronous store the session snapshot persists to. */
     readonly persistence: SessionPersistence;
 
     /** The session API gateway. */
-    readonly api: SessionApi<U, C>;
+    readonly api: SessionApi<U, C, P>;
 
     /** Resolve the stable device fingerprint. */
     readonly device: () => SessionDevice;
@@ -169,7 +174,7 @@ interface Installed {
 /**
  * A sign-in's credential exchange.
  */
-interface Exchange {
+interface Exchange<P extends PendingAuthentication> {
     /** The sign-in attempt. */
     readonly attempt: object;
 
@@ -177,7 +182,7 @@ interface Exchange {
     readonly lineage: string;
 
     /** Send the sign-in request, presenting the given refresh token. */
-    readonly send: (refreshToken: string | null) => Promise<LoginResult>;
+    readonly send: (refreshToken: string | null) => Promise<LoginResult<P>>;
 
     /** Sign an issued session out on the server, swallowing a failure. */
     readonly signOut: (tokens: SessionTokens) => Promise<void>;
@@ -196,6 +201,11 @@ interface Refresh {
     /** Whether the refreshed session is still held, and the sign-in attempt then current. */
     readonly turn: Turn;
 }
+
+/**
+ * A refresh outcome that hands no pending session back.
+ */
+type NonPendingRefreshOutcome = Exclude<RefreshOutcome, Record<'kind', 'interactionRequired'>>;
 
 const AUTHENTICATED = { kind: 'authenticated' } as const;
 const SUPERSEDED = { kind: 'superseded' } as const;
@@ -286,11 +296,11 @@ export async function hydrateSession<U extends SessionUser, C>(
  * @throws {@link SessionError} when the context creates an empty lineage,
  * before anything is sent
  */
-export async function loginWithCredentials<U extends SessionUser, C>(
-    state: SessionState<U>,
-    context: SessionCoreContext<NoInfer<U>, C>,
-    credentials: C,
-): Promise<LoginOutcome> {
+export async function loginWithCredentials<
+    U extends SessionUser,
+    C,
+    P extends PendingAuthentication = PendingAuthentication,
+>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C, P>, credentials: C): Promise<LoginOutcome<P>> {
     const scope = scopeOf(state, context);
     const lineage = createLineage(context);
     const device = context.device();
@@ -356,10 +366,10 @@ export async function loginWithCredentials<U extends SessionUser, C>(
  * session nor signing that session out succeeds, a refresh can present its
  * cookie for the stored session.
  */
-export async function refreshSession<U extends SessionUser, C>(
+export async function refreshSession<U extends SessionUser, C, P extends PendingAuthentication = PendingAuthentication>(
     state: SessionState<U>,
-    context: SessionCoreContext<NoInfer<U>, C>,
-): Promise<RefreshOutcome> {
+    context: SessionCoreContext<NoInfer<U>, C, P>,
+): Promise<RefreshOutcome<P>> {
     const scope = scopeOf(state, context);
     const { ledger } = scope;
     const session = ledger.session;
@@ -528,10 +538,10 @@ export function sessionIdentity(state: SessionState<SessionUser>): object | null
  *
  * @returns the installed sign-in, or what the sign-in reports instead
  */
-async function exchangeCredentials(
+async function exchangeCredentials<P extends PendingAuthentication>(
     scope: Scope,
-    exchange: Exchange,
-): Promise<Installed | Exclude<LoginOutcome, typeof AUTHENTICATED>> {
+    exchange: Exchange<P>,
+): Promise<Installed | Exclude<LoginOutcome<P>, typeof AUTHENTICATED>> {
     const { state, ledger } = scope;
 
     /** Whether no other sign-in, sign-out or clear has started since. */
@@ -609,11 +619,11 @@ async function rollBack(scope: Scope, isInstalled: () => boolean): Promise<void>
  * Refresh while holding the exchange lock: bring the state in line with the
  * persisted session, then ask the server and persist what it answers.
  */
-async function exchangeRefresh<U extends SessionUser, C>(
+async function exchangeRefresh<U extends SessionUser, C, P extends PendingAuthentication>(
     scope: Scope,
-    api: SessionApi<U, C>,
+    api: SessionApi<U, C, P>,
     refresh: Refresh,
-): Promise<RefreshOutcome> {
+): Promise<RefreshOutcome<P>> {
     const { state, ledger } = scope;
     const { turn } = refresh;
     const settled = await (ledger.unsaved === null ? reconcile(scope, refresh) : retryUnsaved(scope, turn));
@@ -653,7 +663,7 @@ async function exchangeRefresh<U extends SessionUser, C>(
  *
  * @returns what the refresh reports, or null when the server is to be asked
  */
-function reconcile(scope: Scope, refresh: Refresh): Promise<RefreshOutcome | null> {
+function reconcile(scope: Scope, refresh: Refresh): Promise<NonPendingRefreshOutcome | null> {
     const { turn } = refresh;
 
     return scope.ledger.operations.run(async () => {
@@ -685,7 +695,7 @@ function reconcile(scope: Scope, refresh: Refresh): Promise<RefreshOutcome | nul
  *
  * @returns what the refresh reports, or null when the server is to be asked
  */
-async function retryUnsaved(scope: Scope, turn: Turn): Promise<RefreshOutcome | null> {
+async function retryUnsaved(scope: Scope, turn: Turn): Promise<NonPendingRefreshOutcome | null> {
     const { ledger } = scope;
     const retried = await ledger.operations.run(() =>
         ledger.unsaved === null ? Promise.resolve(SAVED) : storeRotation(scope, turn, ledger.version, ledger.unsaved),
@@ -772,10 +782,10 @@ async function fetchCurrentUser<U extends SessionUser, C>(
  * Ask the gateway for a refresh, classifying a thrown failure with the default
  * policy.
  */
-async function requestRefresh<U extends SessionUser, C>(
-    api: SessionApi<U, C>,
+async function requestRefresh<U extends SessionUser, C, P extends PendingAuthentication>(
+    api: SessionApi<U, C, P>,
     refreshToken: string | null,
-): Promise<RefreshResult> {
+): Promise<RefreshResult<P>> {
     try {
         return await api.refresh(refreshToken);
     } catch (error) {
@@ -864,12 +874,12 @@ function isApplied(stored: RotationStore): stored is typeof SAVED | typeof ADOPT
  * @returns the outcome, refreshed when a rotation of the session was adopted,
  * or the failure to clear it
  */
-async function discard(
+async function discard<P extends PendingAuthentication>(
     scope: Scope,
     turn: Turn,
     presented: SessionVersion,
-    outcome: RefreshOutcome,
-): Promise<RefreshOutcome> {
+    outcome: RefreshOutcome<P>,
+): Promise<RefreshOutcome<P>> {
     const { state, ledger } = scope;
 
     if (!turn.isCurrent()) {
