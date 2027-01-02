@@ -222,6 +222,10 @@
             "types": "./dist/query/resource-client.d.ts",
             "default": "./dist/query/resource-client.js"
         },
+        "./query/resource-path": {
+            "types": "./dist/query/resource-path.d.ts",
+            "default": "./dist/query/resource-path.js"
+        },
         "./realtime/exponential-backoff": {
             "types": "./dist/realtime/exponential-backoff.d.ts",
             "default": "./dist/realtime/exponential-backoff.js"

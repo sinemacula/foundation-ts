@@ -1,23 +1,25 @@
 /**
- * Unit tests for the default refresh-failure classification.
+ * Unit tests for the default refresh-failure classification and the refresh
+ * failure types.
  *
  * @author      Ben Carey <bdmc@sinemacula.co.uk>
  * @copyright   2026 Sine Macula Limited
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, expectTypeOf, it } from 'vitest';
 
-import { ApiErrorCode, CancelledError, HttpError, NetworkError } from '../http/http-error';
+import { CancelledError, HttpError, NetworkError } from '../http/http-error';
 import { SessionError } from './session-error';
-import { classifyRefreshError, isRefreshCookieMissing } from './session-outcomes';
+import type { RefreshOutcome, RefreshRejectionReason, RefreshResult } from './session-outcomes';
+import { classifyRefreshError } from './session-outcomes';
 
 describe('classifyRefreshError', () => {
     it('treats a 401 as the server rejecting the refresh credential', () => {
         expect(classifyRefreshError(new HttpError(401, 'Unauthorized'))).toBe('rejected');
     });
 
-    it('treats a 401 for a missing refresh cookie as a rejection', () => {
-        expect(classifyRefreshError(missingCookie())).toBe('rejected');
+    it('treats a 401 as a rejection whatever its API code', () => {
+        expect(classifyRefreshError(new HttpError(401, 'Unauthenticated.', null, { code: 30001 }))).toBe('rejected');
     });
 
     it.each([408, 429, 500, 502, 503, 599])('treats a %i as retryable', status => {
@@ -55,28 +57,20 @@ describe('classifyRefreshError', () => {
     });
 });
 
-describe('isRefreshCookieMissing', () => {
-    it('recognises a 401 carrying the missing refresh cookie code', () => {
-        expect(isRefreshCookieMissing(missingCookie())).toBe(true);
+describe('refresh failure types', () => {
+    it('give a rejected result and outcome an optional reason', () => {
+        expectTypeOf<Extract<RefreshResult, Record<'kind', 'rejected'>>>()
+            .toHaveProperty('reason')
+            .toEqualTypeOf<RefreshRejectionReason | undefined>();
+        expectTypeOf<Extract<RefreshOutcome, Record<'kind', 'rejected'>>>()
+            .toHaveProperty('reason')
+            .toEqualTypeOf<RefreshRejectionReason | undefined>();
     });
 
-    it.each([
-        ['another 401 code', new HttpError(401, 'Unauthorized', null, { code: ApiErrorCode.Unauthenticated })],
-        ['a 401 without a code', new HttpError(401, 'Unauthorized')],
-        [
-            'the code on another status',
-            new HttpError(403, 'Forbidden', null, { code: ApiErrorCode.RefreshCookieMissing }),
-        ],
-        ['a transport failure', new NetworkError('offline')],
-        ['a non-error', ApiErrorCode.RefreshCookieMissing],
-    ])('rejects %s', (_, error) => {
-        expect(isRefreshCookieMissing(error)).toBe(false);
+    it('give a retryable or failed result and outcome no reason', () => {
+        expectTypeOf<Extract<RefreshResult, Record<'kind', 'retryable' | 'failed'>>>().not.toBeNever();
+        expectTypeOf<Extract<RefreshResult, Record<'kind', 'retryable' | 'failed'>>>().not.toHaveProperty('reason');
+        expectTypeOf<Extract<RefreshOutcome, Record<'kind', 'retryable' | 'failed'>>>().not.toBeNever();
+        expectTypeOf<Extract<RefreshOutcome, Record<'kind', 'retryable' | 'failed'>>>().not.toHaveProperty('reason');
     });
 });
-
-/**
- * Build the refusal of a refresh that carried no refresh cookie.
- */
-function missingCookie(): HttpError {
-    return new HttpError(401, 'Unauthenticated.', null, { code: ApiErrorCode.RefreshCookieMissing });
-}

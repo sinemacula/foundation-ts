@@ -217,14 +217,29 @@ const query = ApiQuery.create()
   aggregates.
 - `$`-prefixed field or relation names, non-finite numbers, blank field or aggregate names, and a page or limit that
   is not a positive integer throw a `QueryError`.
-- `ResourceClient` percent-encodes each `/`-separated id segment and rejects an id with an empty, `.` or `..` segment
-  before sending a request.
+- `resourcePath(path, id)` (`query/resource-path`) joins a collection path and a raw id with one slash, trimming
+  trailing path slashes and leading id slashes, and percent-encodes each `/`-separated id segment. After trimming, an
+  empty, `.` or `..` segment, or a lone surrogate, throws a `QueryError`. The path must be trusted path text without a
+  query or fragment and is otherwise used unchanged. `ResourceClient` builds its item paths with it, so an invalid id
+  rejects before a request is sent.
 - `ResourceClient.list` returns the mapped `items`, `meta`
   (`{ mode: 'length-aware', total, totalCapped, count, hasMore }`, `{ mode: 'cursor', hasMore }`, or `null`), the
   pagination `links`, and `nextCursor` / `prevCursor` read from them.
 - `totalCapped` is true when more items match than `total` reports: offset pages stop at the toolkit's offset cap, so
   show `total` as a lower bound, such as `10,000+`, and page the whole set with `useCursorPagination()` and
   `cursor(nextCursor)`. An omitted `total_capped` reads as false for older servers; a non-boolean one makes `meta` null.
+
+Compose `resourcePath` for requests `ResourceClient` does not make, such as nested resources and actions. Slashes
+inside an id still separate segments, so an id can address a nested route.
+
+```ts
+import { resourcePath } from '@sinemacula/foundation/query/resource-path';
+
+const post = resourcePath('posts', postId);
+
+await api().get(resourcePath(`${post}/comments`, commentId));
+await api().post(`${post}/publish`);
+```
 
 The toolkit enforces cost caps server-side and answers a request over one with a 422. The defaults are: `limit` 100,
 3 order keys, 5 aggregates, an offset of 500000 rows, 500 `$in` items, 100 filter nodes, a filter depth of 3, and
@@ -371,9 +386,12 @@ results further apart than a probe cycle never count towards one window.
 ### Refused refresh cookies
 
 With the cookie transport, a browser that blocks the API's refresh cookie signs in, then sends its first refresh without
-the cookie. The API refuses it with `ApiErrorCode.RefreshCookieMissing`; the refresh is still `rejected` and clears the
-session, and `isRefreshCookieMissing(outcome.error)` tells it apart from an expired or revoked credential so the
-application can say why. A cookie that expired or was cleared arrives missing too.
+the cookie. The refresh is still `rejected` and clears the session. A gateway that knows the request carried no refresh
+cookie gives the rejection `reason: 'missingCookie'`, which the refresh outcome keeps, so the application can check
+`outcome.kind === 'rejected' && outcome.reason === 'missingCookie'` to explain the sign-out. The reason does not say the
+cookie was blocked, since one that expired or was cleared is missing too. APIs pick their own code for this refusal: in
+cookie transport, the default gateway gives a rejection this reason when the response is a 401 whose `error.code`
+matches `missingRefreshCookieCode`. Without this option, its rejections carry no reason.
 
 ### React Native
 
