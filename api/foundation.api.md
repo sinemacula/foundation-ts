@@ -1330,6 +1330,7 @@ export interface DefaultSessionApiOptions<C = PasswordCredentials> {
     readonly paths?: SessionPaths;
     readonly loginBody?: (credentials: C, device: SessionDevice, refreshToken: string | null) => unknown;
     readonly now?: () => number;
+    readonly missingRefreshCookieCode?: number;
 }
 export interface SessionUserMapping<U extends SessionUser> {
     readonly mapUser: (payload: unknown) => U;
@@ -1492,6 +1493,7 @@ export interface PendingAuthentication {
     readonly requires: readonly string[];
 }
 export type RefreshFailureKind = "rejected" | "retryable" | "failed";
+export type RefreshRejectionReason = "missingCookie";
 export type LoginResult = {
     readonly kind: "authenticated";
     readonly tokens: SessionTokens;
@@ -1506,7 +1508,11 @@ export type RefreshResult = {
     readonly kind: "interactionRequired";
     readonly pending: PendingAuthentication;
 } | {
-    readonly kind: RefreshFailureKind;
+    readonly kind: "rejected";
+    readonly error: unknown;
+    readonly reason?: RefreshRejectionReason;
+} | {
+    readonly kind: Exclude<RefreshFailureKind, "rejected">;
     readonly error: unknown;
 };
 export type LoginOutcome = {
@@ -1523,13 +1529,16 @@ export type RefreshOutcome = {
     readonly kind: "interactionRequired";
     readonly pending: PendingAuthentication;
 } | {
-    readonly kind: RefreshFailureKind;
+    readonly kind: "rejected";
+    readonly error: unknown;
+    readonly reason?: RefreshRejectionReason;
+} | {
+    readonly kind: Exclude<RefreshFailureKind, "rejected">;
     readonly error: unknown;
 } | {
     readonly kind: "superseded";
 };
 export declare function classifyRefreshError(error: unknown): RefreshFailureKind;
-export declare function isRefreshCookieMissing(error: unknown): boolean;
 ```
 
 ## dist/session/session-persistence.d.ts
