@@ -22,8 +22,11 @@ const segment = fc
     .oneof(fc.string({ unit: 'binary' }), fc.string({ unit: fc.constantFrom('.', '%', '\\', '?', '#') }))
     .filter(value => !value.includes('/') && !INVALID_SEGMENTS.includes(value));
 
-/** Any id, dense in separators and dots. */
-const anyId = fc.oneof(fc.string({ unit: 'binary' }), fc.string({ unit: fc.constantFrom('/', '.', '%', 'a') }));
+/** Any id, dense in separators, dots and surrogate halves. */
+const anyId = fc.oneof(
+    fc.string({ unit: 'binary' }),
+    fc.string({ unit: fc.constantFrom('/', '.', '%', 'a', '\uD800', '\uDBFF', '\uDC00', '\uDFFF') }),
+);
 
 /**
  * Assert that a URL parser reads a path built under `widgets` as exactly the
@@ -71,7 +74,7 @@ describe('resourcePath', () => {
         expect(resourcePath('widgets', id)).toBe(expected);
     });
 
-    it.each(['', '/', '//', '.', '..', 'a/../b', 'w1/', 'a//b'])('rejects the id %j', id => {
+    it.each(['', '/', '//', '.', '..', 'a/../b', 'w1/', 'a//b', '\uD800', 'w\uDC00'])('rejects the id %j', id => {
         expect(() => resourcePath('widgets', id)).toThrow(
             new QueryError(`The resource id "${id}" is not a valid path.`),
         );

@@ -10,6 +10,9 @@ import { QueryError } from './query-error';
 /** The id segments that would address the collection or a parent path. */
 const INVALID_SEGMENTS: readonly string[] = ['', '.', '..'];
 
+/** A lone surrogate, which has no UTF-8 form to percent-encode. */
+const LONE_SURROGATE = /[\uD800-\uDFFF]/u;
+
 /**
  * Join a collection path and a raw id into a request path.
  *
@@ -21,12 +24,12 @@ const INVALID_SEGMENTS: readonly string[] = ['', '.', '..'];
  * unchanged
  * @param id - the raw id, not percent-encoded
  * @throws {@link QueryError} when the trimmed id has an empty, `.` or `..`
- * segment
+ * segment, or the id holds a lone surrogate
  */
 export function resourcePath(path: string, id: string): string {
     const segments = id.replace(/^\/+/u, '').split('/');
 
-    if (segments.some(segment => INVALID_SEGMENTS.includes(segment))) {
+    if (LONE_SURROGATE.test(id) || segments.some(segment => INVALID_SEGMENTS.includes(segment))) {
         throw new QueryError(`The resource id "${id}" is not a valid path.`);
     }
 
