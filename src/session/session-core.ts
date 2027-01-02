@@ -388,12 +388,16 @@ export async function loginWithCredentials<
  * authentication, clears the session unless another context has meanwhile
  * persisted a newer one, which is adopted instead; a failure to clear it is
  * reported as such. A transient or other failure keeps the tokens. A signed-out
- * state makes no request. A rotation that could not be persisted is invisible
- * to other contexts, so one of them presenting the spent token after the
- * server's grace window can still get the session revoked. Likewise, when a
- * sign-in's session is held by no context and neither clearing the stored
- * session nor signing that session out succeeds, a refresh can present its
- * cookie for the stored session.
+ * state makes no request. A refresh superseded after it asked the server holds
+ * the exchange lock until the persistence operations the state has queued
+ * settle, so no other exchange reads the store before the sign-out or clear
+ * that superseded it has been persisted or has failed. A rotation that could
+ * not be persisted, or that was discarded for a sign-out or clear whose write
+ * then failed, is invisible to other contexts, so one of them presenting the
+ * spent token after the server's grace window can still get the session
+ * revoked. Likewise, when a sign-in's session is held by no context and neither
+ * clearing the stored session nor signing that session out succeeds, a refresh
+ * can present its cookie for the stored session.
  */
 export async function refreshSession<U extends SessionUser, C, P extends PendingAuthentication = PendingAuthentication>(
     state: SessionState<U>,
@@ -688,6 +692,23 @@ async function exchangeRefresh<U extends SessionUser, C, P extends PendingAuthen
 
     const presented = ledger.version;
     const result = await requestRefresh(api, state.refreshToken);
+    const outcome = await settleAnswer(scope, refresh, presented, result);
+
+    return outcome.kind === 'superseded' ? overtaken(ledger) : outcome;
+}
+
+/**
+ * Persist what the server answered a refresh, unless the refresh has been
+ * superseded since it asked.
+ */
+async function settleAnswer<P extends PendingAuthentication>(
+    scope: Scope,
+    refresh: Refresh,
+    presented: SessionVersion,
+    result: RefreshResult<P>,
+): Promise<RefreshOutcome<P>> {
+    const { ledger } = scope;
+    const { turn } = refresh;
 
     if (!turn.isCurrent()) {
         return SUPERSEDED;
@@ -705,6 +726,15 @@ async function exchangeRefresh<U extends SessionUser, C, P extends PendingAuthen
     }
 
     return ledger.operations.run(() => discard(scope, turn, presented, result));
+}
+
+/**
+ * Report a refresh superseded once the server may have spent the stored pair,
+ * after the persistence operations the state has queued settle, so no other
+ * exchange reads the store before the clear that superseded it has settled.
+ */
+function overtaken(ledger: Ledger): Promise<typeof SUPERSEDED> {
+    return ledger.operations.run(() => Promise.resolve(SUPERSEDED));
 }
 
 /**

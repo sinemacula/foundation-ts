@@ -524,4 +524,41 @@ describe('contexts sharing a persisted session', () => {
         expect(a.state.accessToken).toBeNull();
         expect(b.state.accessToken).toBeNull();
     });
+
+    it.each([
+        ['with no grace window', { graceMs: 0 }, 0],
+        ['after the grace window', {}, 31_000],
+        ['in cookie transport', { transport: 'cookie' as const }, 0],
+    ])(
+        'leave the session signed out, never revoked for reuse, when a sign-out overtakes a refresh %s',
+        async (_label, options, wait) => {
+            const built = world(options);
+            const [a, b] = await twoSignedIn(built);
+            const release = b.hold('refresh');
+
+            const refresh = refreshSession(b.state, b.context);
+
+            await flush();
+            let open!: () => void;
+            built.persistenceLock.gate = new Promise<void>(resolve => {
+                open = resolve;
+            });
+            const logout = logoutSession(b.state, b.context);
+            const releaseOther = a.hold('refresh');
+            const other = refreshSession(a.state, a.context);
+
+            release();
+            await flush();
+            built.advance(wait);
+            releaseOther();
+            await flush();
+            open();
+            await Promise.all([refresh, logout]);
+
+            await expect(other).resolves.toStrictEqual({ kind: 'superseded' });
+            expect(built.server.session('s1')?.revoked).toBe('signed_out');
+            expect(served(built.server, 'refresh')).toBe(1);
+            expect(a.state).toStrictEqual(createInitialSessionState());
+        },
+    );
 });
