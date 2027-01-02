@@ -221,6 +221,15 @@ class FakePersistence implements SessionPersistence {
     /** A gate the next clear waits on. */
     clearGate: Promise<void> | null = null;
 
+    /** A gate the next load's answer waits on, once the snapshot is read. */
+    loadAnswerGate: Promise<void> | null = null;
+
+    /** A gate the next save's answer waits on, once the save is made or refused. */
+    saveAnswerGate: Promise<void> | null = null;
+
+    /** A gate the next clear's answer waits on, once the clear is made or refused. */
+    clearAnswerGate: Promise<void> | null = null;
+
     /**
      * Read the snapshot.
      */
@@ -229,7 +238,11 @@ class FakePersistence implements SessionPersistence {
         await this.#pass('loadGate');
         this.#fail('loadFailure');
 
-        return this.snapshot;
+        const snapshot = this.snapshot;
+
+        await this.#pass('loadAnswerGate');
+
+        return snapshot;
     }
 
     /**
@@ -240,11 +253,13 @@ class FakePersistence implements SessionPersistence {
         await this.#pass('saveGate');
         this.#fail('saveFailure');
 
-        if (!this.#isAt(expected)) {
-            return { status: 'changed', current: this.snapshot };
-        }
+        const result: SessionSaveResult = this.#isAt(expected)
+            ? { status: 'saved', revision: this.write(session.tokens, session.lineage) }
+            : { status: 'changed', current: this.snapshot };
 
-        return { status: 'saved', revision: this.write(session.tokens, session.lineage) };
+        await this.#pass('saveAnswerGate');
+
+        return result;
     }
 
     /**
@@ -255,11 +270,13 @@ class FakePersistence implements SessionPersistence {
         await this.#pass('clearGate');
         this.#fail('clearFailure');
 
-        if (!this.#isAt(expected)) {
-            return { status: 'changed', current: this.snapshot };
-        }
+        const result: SessionClearResult = this.#isAt(expected)
+            ? { status: 'cleared', revision: this.write(null) }
+            : { status: 'changed', current: this.snapshot };
 
-        return { status: 'cleared', revision: this.write(null) };
+        await this.#pass('clearAnswerGate');
+
+        return result;
     }
 
     /**
@@ -290,7 +307,9 @@ class FakePersistence implements SessionPersistence {
     /**
      * Wait on the gate stored under the given field, once.
      */
-    async #pass(field: 'loadGate' | 'saveGate' | 'clearGate'): Promise<void> {
+    async #pass(
+        field: 'loadGate' | 'saveGate' | 'clearGate' | 'loadAnswerGate' | 'saveAnswerGate' | 'clearAnswerGate',
+    ): Promise<void> {
         const gate = this[field];
 
         this[field] = null;
@@ -336,6 +355,7 @@ class CountingLock implements SessionLock {
 
 const HELD = 'held';
 const OTHER = 'other';
+const NEWER = 'newer';
 const DEVICE: SessionDevice = { uuid: 'device-uuid', os: 'macOS' };
 const CREDENTIALS: PasswordCredentials = { email: 'alice@example.com', password: 'secret' };
 const ALICE: SessionUser = { id: 'u1', email: 'alice@example.com', name: 'Alice', permissions: [] };
@@ -716,6 +736,164 @@ describe('hydrateSession', () => {
             expect(persistence.snapshot).toStrictEqual({ revision: 2, session: persisted('a', 'lineage-1') });
         },
     );
+
+    it.each([
+        ['a newer sign-in', 'another sign-in', tokens('b'), tokens('c'), NEWER, { ...tokens('c'), user: null }],
+        ['a rotation of it', 'another sign-in', tokens('b'), tokens('c'), OTHER, { ...tokens('c'), user: null }],
+        ['a sign-out', 'another sign-in', tokens('b'), null, OTHER, createInitialSessionState()],
+        ['a sign-in', 'a sign-out', null, tokens('c'), NEWER, { ...tokens('c'), user: null }],
+    ])(
+        'applies %s persisted after an earlier hydration read %s',
+        async (_later, _earlier, read, written, lineage, expected) => {
+            const { state, persistence, context } = await signedIn(tokens('a'));
+            const answer = deferred<undefined>();
+            persistence.write(read);
+            persistence.loadAnswerGate = answer.promise;
+
+            const earlier = hydrateSession(state, context);
+
+            await flush();
+            persistence.write(written, lineage);
+            const later = hydrateSession(state, context);
+
+            answer.resolve(undefined);
+            await Promise.all([earlier, later]);
+
+            expect(state).toStrictEqual(expected);
+            expect(persistence.operations).toStrictEqual(['load', 'load']);
+        },
+    );
+
+    it.each<[string, 'load' | 'save' | 'clear', (fixture: Fixture) => Promise<unknown>]>([
+        [
+            'a refresh adopts another as it reads the store',
+            'load',
+            ({ state, context }) => refreshSession(state, context),
+        ],
+        [
+            'a refresh adopts another as it tries to persist its rotation',
+            'save',
+            ({ state, api, context }) => {
+                api.refreshes.push({ kind: 'refreshed', tokens: tokens('r') });
+
+                return refreshSession(state, context);
+            },
+        ],
+        [
+            'a refresh adopts another as it tries to clear its refused session',
+            'clear',
+            ({ state, api, context }) => {
+                api.refreshes.push(REJECTED);
+
+                return refreshSession(state, context);
+            },
+        ],
+        [
+            'an access-token replacement adopts another as it tries to persist its token',
+            'save',
+            ({ state, context }) => replaceAccessToken(state, context, stepUp(state)),
+        ],
+    ])('applies a newer sign-in persisted while %s', async (_label, operation, transition) => {
+        const built = await signedIn(tokens('a'));
+        const { state, persistence, context } = built;
+        const reached = deferred<undefined>();
+        const answer = deferred<undefined>();
+        persistence[`${operation}Gate`] = reached.promise;
+        persistence[`${operation}AnswerGate`] = answer.promise;
+
+        const adopting = transition(built);
+
+        await flush();
+        persistence.write(tokens('b'));
+        reached.resolve(undefined);
+        await flush();
+        persistence.write(tokens('c'), NEWER);
+        const hydrate = hydrateSession(state, context);
+
+        answer.resolve(undefined);
+
+        await expect(adopting).resolves.toStrictEqual({ kind: 'superseded' });
+        await hydrate;
+        expect(state).toStrictEqual({ ...tokens('c'), user: null });
+    });
+
+    it.each([
+        [
+            'sign-in',
+            ({ state, api, context }: Fixture): Promise<unknown> => {
+                api.logins.push({ kind: 'authenticated', tokens: tokens('x') });
+                api.users.push(BOB);
+
+                return loginWithCredentials(state, context, CREDENTIALS);
+            },
+            ['load', 'save@1:access-x', 'save@3:access-x'],
+            { ...tokens('x'), user: BOB },
+            { revision: 4, session: persisted('x', 'lineage-1') },
+        ],
+        [
+            'sign-out',
+            ({ state, context }: Fixture): Promise<unknown> => logoutSession(state, context),
+            ['load', 'clear@1', 'clear@3', 'load'],
+            createInitialSessionState(),
+            { revision: 4, session: null },
+        ],
+        [
+            'clear',
+            ({ state, context }: Fixture): Promise<unknown> => clearSession(state, context),
+            ['load', 'clear@1', 'clear@3'],
+            createInitialSessionState(),
+            { revision: 4, session: null },
+        ],
+    ])(
+        'skips a queued read when a %s in this state overtakes it',
+        async (_label, transition, operations, expected, stored) => {
+            const built = await signedIn(tokens('a'));
+            const { state, persistence, context } = built;
+            const answer = deferred<undefined>();
+            persistence.write(tokens('b'));
+            persistence.loadAnswerGate = answer.promise;
+
+            const earlier = hydrateSession(state, context);
+
+            await flush();
+            persistence.write(tokens('c'), NEWER);
+            const later = hydrateSession(state, context);
+            const overtaking = transition(built);
+
+            await flush();
+            answer.resolve(undefined);
+            await Promise.all([earlier, later, overtaking]);
+
+            expect(state).toStrictEqual(expected);
+            expect(persistence.operations).toStrictEqual(operations);
+            expect(persistence.snapshot).toStrictEqual(stored);
+        },
+    );
+
+    it('supersedes a sign-in started after the hydration ahead of it, once it replaces the session', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const answer = deferred<undefined>();
+        const response = deferred<LoginResult>();
+        api.logins.push(response.promise);
+        persistence.write(tokens('b'));
+        persistence.loadAnswerGate = answer.promise;
+
+        const earlier = hydrateSession(state, context);
+
+        await flush();
+        const login = loginWithCredentials(state, context, CREDENTIALS);
+
+        persistence.write(tokens('c'), NEWER);
+        const later = hydrateSession(state, context);
+
+        answer.resolve(undefined);
+        await Promise.all([earlier, later]);
+        response.resolve({ kind: 'authenticated', tokens: tokens('x') });
+
+        await expect(login).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(state).toStrictEqual({ ...tokens('c'), user: null });
+        expect(api.logoutCalls).toStrictEqual([tokens('x')]);
+    });
 
     it('discards the snapshot when a transition overtook the read', async () => {
         const { state, persistence, context } = await signedIn(tokens('a'));
