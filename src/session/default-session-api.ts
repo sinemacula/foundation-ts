@@ -6,6 +6,7 @@
  */
 
 import type { HttpClient, HttpRequestOptions } from '../http/http-client';
+import { HttpError } from '../http/http-error';
 import { isRecord } from '../support/is-record';
 import type { PasswordCredentials, SessionApi, SessionDevice } from './session-api';
 import { SessionError } from './session-error';
@@ -58,6 +59,9 @@ export interface DefaultSessionApiOptions<C = PasswordCredentials> {
 
     /** The clock, in epoch milliseconds, the access token expiry is computed against. Default `Date.now`. */
     readonly now?: () => number;
+
+    /** The API's own `error.code` for a 401 caused by a missing refresh cookie; reported as rejection reason `missingCookie`. Cookie transport only. Default none. */
+    readonly missingRefreshCookieCode?: number;
 }
 
 /**
@@ -120,6 +124,7 @@ export function createDefaultSessionApi<C, U extends SessionUser>(
     const paths: Required<SessionPaths> = { ...DEFAULT_PATHS, ...options.paths };
     const mapUser = options.mapUser ?? mapDefaultUser;
     const mapSession = createSessionMapper(transport, options.now ?? Date.now);
+    const missingCookieCode = transport === 'cookie' ? options.missingRefreshCookieCode : undefined;
     const cookie: HttpRequestOptions =
         transport === 'cookie' ? { headers: CROSS_SITE_HEADERS, credentials: 'include' } : {};
     const signIn: HttpRequestOptions = { ...cookie, retryOnUnauthorized: false };
@@ -160,7 +165,7 @@ export function createDefaultSessionApi<C, U extends SessionUser>(
 
                 return result.kind === 'authenticated' ? { kind: 'refreshed', tokens: result.tokens } : result;
             } catch (error) {
-                return { kind: classifyRefreshError(error), error };
+                return refreshFailure(error, missingCookieCode);
             }
         },
         async logout(tokens): Promise<void> {
@@ -175,6 +180,23 @@ export function createDefaultSessionApi<C, U extends SessionUser>(
             return mapUser(unwrapOptionalEnvelope(raw));
         },
     };
+}
+
+/**
+ * Classify a failed refresh request, giving a rejection the `missingCookie`
+ * reason when its error carries the API's code for one.
+ *
+ * @param missingCookieCode - the API's code for a missing refresh cookie, or
+ * undefined when none is recognised
+ */
+function refreshFailure(error: unknown, missingCookieCode: number | undefined): RefreshResult {
+    const kind = classifyRefreshError(error);
+
+    if (kind === 'rejected' && error instanceof HttpError && error.code === missingCookieCode) {
+        return { kind, error, reason: 'missingCookie' };
+    }
+
+    return { kind, error };
 }
 
 /**

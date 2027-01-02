@@ -299,9 +299,15 @@ describe('ApiErrorCode', () => {
             PreconditionFailed: 10114,
             PreconditionRequired: 10115,
             UnsupportedMediaType: 10116,
+            IdempotencyKeyRequired: 10117,
+            InvalidIdempotencyKey: 10118,
+            IdempotencyKeyInUse: 10119,
+            IdempotencyKeyReused: 10120,
             MaintenanceMode: 10200,
             QueryTooExpensive: 10201,
-            RefreshCookieMissing: 10202,
+            ApiVersionRequired: 10202,
+            UnsupportedApiVersion: 10203,
+            RetiredApiVersion: 10204,
         });
     });
 });
