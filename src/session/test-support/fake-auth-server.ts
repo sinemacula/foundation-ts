@@ -247,12 +247,13 @@ export class FakeAuthServer {
      * as a confirmation endpoint does once the person has confirmed who they
      * are, leaving its rotation and the cookie jar untouched.
      *
-     * @throws {@link HttpError} 401 when the bearer belongs to no live session
+     * @throws {@link HttpError} 401 when the bearer belongs to no live session or
+     * was issued before the session moved to another principal
      */
     stepUp(accessToken: string | null): Pick<SessionTokens, 'accessToken' | 'expiresAtEpochMs'> {
         const record = this.#bearer(accessToken);
 
-        if (record === undefined) {
+        if (record === undefined || this.principalOf(accessToken) !== record.principal) {
             throw refused();
         }
 

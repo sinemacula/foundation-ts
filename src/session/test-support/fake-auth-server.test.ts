@@ -332,13 +332,15 @@ describe('FakeAuthServer', () => {
             expect(server.session('s1')?.revoked).toBe('superseded');
         });
 
-        it('issues a step-up token acting as the principal the session has moved to', async () => {
+        it('refuses a step-up for a bearer issued before the session moved', async () => {
             const { server, api } = harness();
             const first = await signIn(api);
+            const moved = await moveTo(api, 'north', first.refreshToken);
 
-            await moveTo(api, 'north', first.refreshToken);
-
-            expect(server.principalOf(server.stepUp(first.accessToken).accessToken)).toBe('north');
+            expect(() => server.stepUp(first.accessToken)).toThrow(
+                expect.objectContaining({ name: 'HttpError', status: 401 }),
+            );
+            expect(server.principalOf(server.stepUp(moved.accessToken).accessToken)).toBe('north');
         });
 
         it.each([

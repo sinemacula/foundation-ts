@@ -458,8 +458,8 @@ leave the refresh credential unchanged. Send the confirmation through the client
 header, which a 401 retry keeps, so a token that expired while the person typed is still refreshed. The outcome is
 `replaced`; `superseded` when the session was signed out or replaced meanwhile, and the token discarded; or `failed`
 when the exchange lock failed or the token could not be persisted, in which case it may still be in state, unsaved,
-until the next hydration or refresh persists it. The client does not retry the refused request; send it again once the
-token is replaced.
+until a hydration or refresh persists it or adopts a version another context persisted over it. The client does not
+retry the refused request; send it again once the token is replaced.
 
 ```ts
 async function pay(payment: Payment): Promise<void> {

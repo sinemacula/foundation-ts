@@ -9,8 +9,8 @@
  * applies only to the session it started on, and an access-token replacement
  * only to the session it names, which every rotation of it keeps, from this
  * context or another, and every other change, a switch included, replaces.
- * Credential exchanges and access-token replacements run one at a time under
- * the exchange lock, across every context sharing it, and a state's persistence
+ * Credential exchanges and every session save run one at a time under the
+ * exchange lock, across every context sharing it, and a state's persistence
  * operations one at a time, each re-checking supersession before it writes. A
  * stored snapshot of the held sign-in or switch at a higher revision only
  * updates the tokens; any other version replaces the session, or signs it out
@@ -70,7 +70,7 @@ export interface SessionCoreContext<
     /** Create the lineage of a new sign-in or switch: a non-empty string unique to it, such as a random UUID; not a secret. */
     readonly createLineage: () => string;
 
-    /** Serialises every sign-in, refresh, switch, sign-out and access-token replacement across the contexts sharing the persisted session, such as a Web Lock, and is never the persistence's own lock; a request that never settles holds every later exchange, so give the HTTP client a timeout that aborts it. Default: one in-process lock per state, which suffices only while one state uses the persisted session. */
+    /** Serialises every sign-in, refresh, switch, sign-out and access-token replacement, and every hydration called while the state holds a pair that could not be persisted, across the contexts sharing the persisted session, such as a Web Lock, and is never the persistence's own lock; a request that never settles holds every later exchange, so give the HTTP client a timeout that aborts it. Default: one in-process lock per state, which suffices only while one state uses the persisted session. */
     readonly exchangeLock?: SessionLock;
 }
 
@@ -122,8 +122,11 @@ interface Ledger {
     /** The persisted version the state is based on. */
     version: SessionVersion;
 
-    /** The rotated session the state holds that could not be persisted, or null. */
+    /** The pair the state holds that could not be persisted, or null. */
     unsaved: PersistedSession | null;
+
+    /** The last rotation or access-token replacement the state persisted, at the revision it produced, or null. */
+    saved: SessionSnapshot | null;
 
     /** Runs the state's persistence operations one at a time. */
     readonly operations: InProcessSessionLock;
@@ -236,6 +239,9 @@ interface Refresh {
 
     /** The lineage of the session being refreshed. */
     readonly lineage: string;
+
+    /** The pair the state held that could not be persisted, or null. */
+    readonly unsaved: PersistedSession | null;
 
     /** Whether the refreshed session is still held, and the sign-in attempt then current. */
     readonly turn: Turn;
@@ -355,10 +361,13 @@ export function createInitialSessionState<U extends SessionUser = SessionUser>()
  * A rotation of the held session updates its tokens, keeping the user. Any
  * other session replaces the state's and drops the user, so the caller
  * refetches it with {@link rehydrateSessionUser} once hydration has settled.
- * While the state holds a rotated pair that could not be persisted, hydration
- * retries persisting it instead. A persistence failure propagates. Installing a
- * sign-in's or switch's session, or signing out or clearing this state, after
- * the call supersedes the hydration; adopting a persisted snapshot does not.
+ * Called while the state holds a pair that could not be persisted, hydration
+ * waits for the exchange lock and retries persisting it, adopting instead what
+ * another context persisted first; a persistence or gateway call an exchange
+ * awaits must therefore not await it. A failure of the persistence or the
+ * exchange lock propagates. Installing a sign-in's or switch's session, or
+ * signing out or clearing this state, after the call supersedes the hydration;
+ * adopting a persisted snapshot does not.
  */
 export async function hydrateSession<U extends SessionUser, C>(
     state: SessionState<U>,
@@ -368,24 +377,30 @@ export async function hydrateSession<U extends SessionUser, C>(
     const { ledger } = scope;
     const epoch = ledger.epoch;
     const turn: Turn = { isCurrent: () => ledger.epoch === epoch, attempt: ledger.signInAttempt };
+    const locked = ledger.unsaved !== null;
 
-    await ledger.operations.run(async () => {
-        if (!turn.isCurrent()) {
-            return;
-        }
+    /** Retry the unsaved pair while holding the exchange lock, otherwise adopt the persisted snapshot. */
+    const hydrate = (): Promise<void> =>
+        ledger.operations.run(async () => {
+            if (!turn.isCurrent()) {
+                return;
+            }
 
-        if (ledger.unsaved !== null) {
-            await saveRotation(scope, turn, ledger.version, ledger.unsaved);
+            if (locked && ledger.unsaved !== null) {
+                await saveRotation(scope, turn, ledger.version, ledger.unsaved);
 
-            return;
-        }
+                return;
+            }
 
-        const snapshot = await scope.persistence.load();
+            const snapshot = await scope.persistence.load();
 
-        if (turn.isCurrent()) {
-            adopt(scope, snapshot, turn.attempt);
-        }
-    });
+            if (turn.isCurrent()) {
+                adopt(scope, snapshot, turn.attempt);
+            }
+        });
+
+    // Outside the operations task, which an exchange holding the lock waits on.
+    await (locked ? exchangeLockOf(context, ledger).run(hydrate) : hydrate());
 }
 
 /**
@@ -466,28 +481,30 @@ export async function loginWithCredentials<
 /**
  * Exchange the refresh credential for a new session.
  *
- * Under the exchange lock the persisted snapshot is read first: a version
- * another context wrote since the call is adopted instead of presenting a token
- * that may be spent, and a failed read reports the failure without a request. A
- * rotated pair is persisted before it is applied; when it cannot be persisted
- * it is kept in state all the same, since the server has spent the old pair,
- * and the next refresh persists it before asking the server, reporting the
- * failure while it still cannot. A refusal, or a return to pending
- * authentication, clears the session unless another context has meanwhile
- * persisted a newer one, which is adopted instead; a failure to clear it is
- * reported as such. A transient or other failure keeps the tokens. A signed-out
- * state makes no request. A refresh superseded after it asked the server holds
- * the exchange lock until the persistence operations the state has queued
- * settle, so no other exchange reads the store before the sign-out or clear
- * that superseded it has been persisted or has failed. Once they settle, and
- * before it releases the lock, it attempts to sign out a rotation it discards
- * that carries a refresh token, in place of any sign-out of the same session
- * pending in this state. A rotation that could not be persisted, or that was
- * discarded and could not be signed out, is invisible to other contexts, so one
- * of them presenting the spent token after the server's grace window can still
- * get the session revoked. Likewise, when a sign-in's session is held by no
- * context and neither clearing the stored session nor signing that session out
- * succeeds, a refresh can present its cookie for the stored session.
+ * Under the exchange lock a pair the state could not persist is retried first,
+ * and otherwise the persisted snapshot is read: a version written since the
+ * call is adopted instead of presenting a token that may be spent, unless it
+ * only persisted the pair the state held at the call, and a failed read or
+ * retry reports the failure without a request. A rotated pair is persisted
+ * before it is applied; when it cannot be persisted it is kept in state all the
+ * same, since the server has spent the old pair, until a hydration or refresh
+ * persists it or adopts a version another context persisted over it. A refusal,
+ * or a return to pending authentication, clears the session unless another
+ * context has meanwhile persisted a newer one, which is adopted instead; a
+ * failure to clear it is reported as such. A transient or other failure keeps
+ * the tokens. A signed-out state makes no request. A refresh superseded after
+ * it asked the server holds the exchange lock until the persistence operations
+ * the state has queued settle, so no other exchange reads the store before the
+ * sign-out or clear that superseded it has been persisted or has failed. Once
+ * they settle, and before it releases the lock, it attempts to sign out a
+ * rotation it discards that carries a refresh token, in place of any sign-out
+ * of the same session pending in this state. A rotation that could not be
+ * persisted, or that was discarded and could not be signed out, is invisible to
+ * other contexts, so one of them presenting the spent token after the server's
+ * grace window can still get the session revoked. Likewise, when a sign-in's
+ * session is held by no context and neither clearing the stored session nor
+ * signing that session out succeeds, a refresh can present its cookie for the
+ * stored session.
  */
 export async function refreshSession<U extends SessionUser, C, P extends PendingAuthentication = PendingAuthentication>(
     state: SessionState<U>,
@@ -505,6 +522,7 @@ export async function refreshSession<U extends SessionUser, C, P extends Pending
     const refresh: Refresh = {
         started: ledger.version,
         lineage,
+        unsaved: ledger.unsaved,
         turn: { isCurrent: () => ledger.session === session, attempt: ledger.signInAttempt },
     };
 
@@ -608,10 +626,10 @@ export async function switchSession<U extends SessionUser, C, P extends PendingA
  * is discarded. Under the exchange lock, after any refresh in flight, the token
  * is persisted with the latest refresh token held, over each rotation of the
  * session another context persisted first. When it cannot be persisted it is
- * kept in state all the same, and the next hydration or refresh persists it.
- * The identity guards only against local supersession: the token must have been
- * issued for that session, by a confirmation that left its refresh credential
- * unchanged.
+ * kept in state all the same, until a hydration or refresh persists it or
+ * adopts a version another context persisted over it. The identity guards only
+ * against local supersession: the token must have been issued for that session,
+ * by a confirmation that left its refresh credential unchanged.
  */
 export async function replaceAccessToken<U extends SessionUser, C>(
     state: SessionState<U>,
@@ -873,7 +891,9 @@ async function exchangeRefresh<U extends SessionUser, C, P extends PendingAuthen
 ): Promise<RefreshOutcome<P>> {
     const { state, ledger } = scope;
     const { turn } = refresh;
-    const settled = await (ledger.unsaved === null ? reconcile(scope, refresh) : retryUnsaved(scope, turn));
+    const settled = await (ledger.unsaved === null
+        ? reconcile(scope, refresh)
+        : retryUnsaved(scope, refresh.turn, () => reconcile(scope, refresh)));
 
     if (settled !== null) {
         return settled;
@@ -990,7 +1010,8 @@ function drain(ledger: Ledger): Promise<void> {
 
 /**
  * Read the persisted snapshot before a refresh, adopting a version written
- * since the refresh was called instead of asking the server.
+ * since the refresh was called, other than one that only persisted the pair it
+ * held, instead of asking the server.
  *
  * @returns what the refresh reports, or null when the server is to be asked
  */
@@ -1006,7 +1027,13 @@ function reconcile(scope: Scope, refresh: Refresh): Promise<NonPendingRefreshOut
             return { kind: 'failed', error };
         }
 
-        if (isSameVersion(versionOf(snapshot), refresh.started)) {
+        const version = versionOf(snapshot);
+        const { saved } = scope.ledger;
+
+        if (
+            isSameVersion(version, refresh.started) ||
+            (saved?.session === refresh.unsaved && isSameVersion(version, versionOf(saved)))
+        ) {
             return null;
         }
 
@@ -1021,16 +1048,24 @@ function reconcile(scope: Scope, refresh: Refresh): Promise<NonPendingRefreshOut
 }
 
 /**
- * Persist a rotated pair a refresh could not persist, before an exchange asks
- * the server again.
+ * Persist the pair the state could not persist before an exchange asks the
+ * server again, or catch up with the persisted session once the pair is gone.
  *
  * @returns what the exchange reports, or null when the server is to be asked
  */
-async function retryUnsaved(scope: Scope, turn: Turn): Promise<Unasked | null> {
+async function retryUnsaved<R>(
+    scope: Scope,
+    turn: Turn,
+    catchUpWith: () => Promise<R | null>,
+): Promise<Unasked | R | null> {
     const { ledger } = scope;
     const retried = await ledger.operations.run(() =>
-        ledger.unsaved === null ? Promise.resolve(SAVED) : storeRotation(scope, turn, ledger.version, ledger.unsaved),
+        ledger.unsaved === null ? Promise.resolve(null) : storeRotation(scope, turn, ledger.version, ledger.unsaved),
     );
+
+    if (retried === null) {
+        return catchUpWith();
+    }
 
     return isApplied(retried) ? null : retried;
 }
@@ -1052,7 +1087,9 @@ async function exchangeSwitch<P extends PendingAuthentication>(
 ): Promise<SwitchExchange<P>> {
     const { state, ledger } = scope;
     const { turn } = change;
-    const settled = await (ledger.unsaved === null ? catchUp(scope, turn) : retryUnsaved(scope, turn));
+    const settled = await (ledger.unsaved === null
+        ? catchUp(scope, turn)
+        : retryUnsaved(scope, turn, () => catchUp(scope, turn)));
 
     if (settled !== null) {
         return settled;
@@ -1444,6 +1481,7 @@ async function saveRotation(
 
     if (result.status === 'saved') {
         ledger.version = { revision: result.revision, lineage: rotation.lineage };
+        ledger.saved = { revision: result.revision, session: rotation };
     }
 
     if (!turn.isCurrent()) {
@@ -1778,6 +1816,7 @@ function ledgerOf(state: object): Ledger {
         signIn: null,
         version: { revision: 0, lineage: null },
         unsaved: null,
+        saved: null,
         operations: new InProcessSessionLock(),
         exchange: new InProcessSessionLock(),
         rehydration: null,
