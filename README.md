@@ -388,10 +388,10 @@ results further apart than a probe cycle never count towards one window.
 
 A gateway that knows more about a pending sign-in than `credential` and `requires`, such as the second factors the
 account has, describes it in an interface extending `PendingAuthentication` and names that as the third type parameter
-of `SessionApi`. `loginWithCredentials` and `refreshSession` infer it from the context, so an `interactionRequired`
-outcome reads it without a cast; the core returns the gateway's pending object unchanged and never persists it. A
-context annotated, or a call given type arguments, that stops before the pending type falls back to the base shape. The
-default gateway reads only `pending_credential` and `requires`.
+of `SessionApi`. `loginWithCredentials`, `refreshSession` and `switchSession` infer it from the context, so an
+`interactionRequired` outcome reads it without a cast; the core returns the gateway's pending object unchanged and never
+persists it. A context annotated, or a call given type arguments, that stops before the pending type falls back to the
+base shape. The default gateway reads only `pending_credential` and `requires`.
 
 ```ts
 interface ChallengePending extends PendingAuthentication {
@@ -492,6 +492,64 @@ async function pay(payment: Payment): Promise<void> {
 
 `confirmIdentity` stands for the application's own confirmation, which sends its request after `session` is read and
 resolves the access token it issued.
+
+### Switching accounts
+
+A person who belongs to several accounts or tenants moves the held session to another with
+`switchSession(state, context, input)`. The gateway implements the optional `SessionApi.switch(input, refreshToken)`,
+which presents the held refresh credential as a refresh does, and names the input's type as the fifth type parameter of
+`SessionApi`; the context infers it, so the input is checked without a cast, and a context or call that stops before it
+cannot switch. A gateway without `switch` compiles unchanged, and `switchSession` throws a `SessionError` for one before
+anything is sent. The default gateway has none, since the route and input are the application's: spread it and add
+`switch`, which, like the gateway's own session requests, passes `retryOnUnauthorized: false` and, in cookie transport,
+sends credentials and the `X-Requested-With` header.
+
+The gateway's answer must say whether the server switched. `retryable` and `failed` mean it provably did not: an error
+the API itself answered (408 and 429 `retryable`, any other refusal `failed`) or a failure before the request was sent.
+`destinationRefused` is the destination refused, `rejected` the refresh credential refused, and `interactionRequired` a
+destination that needs a further step. Anything else, such as a proxy's 502 or 504, a timeout or a success response that
+cannot be read, is `unconfirmed`, and so is anything the gateway throws.
+
+Under the exchange lock the switch first catches up with the persisted session, so it presents the newest refresh token.
+The destination's session is persisted, then installed under a new lineage: `sessionIdentity` changes, every other
+context adopts it as another session and loads its user again, and refreshes, replacements and switches captured against
+the earlier session are superseded without a request. The user is then loaded outside the lock. The outcome is:
+
+- `switched`, holding the destination's session and its user;
+- `switchedWithoutUser` when the user could not be loaded, keeping the switched session: load the user again with
+  `rehydrateSessionUser` rather than switching again;
+- `destinationRefused` or `retryable`, keeping the session;
+- `interactionRequired`, clearing the session from state and persistence without a server sign-out and handing back the
+  pending session, which `loginWithCredentials` completes through a gateway that accepts the pending credential;
+- `rejected`, clearing the session, with the gateway's `reason` when known;
+- `unconfirmed`, clearing the session too, without a server sign-out, since a refresh inside the server's grace window,
+  or a cookie the lost answer set, could otherwise install the destination's tokens under the earlier user; sign in
+  again;
+- `failed`, keeping the session when nothing was sent or the server proved it did not switch, and resetting the state
+  and signing the destination's session out on the server when it could not be persisted;
+- `superseded` when the state held no session, or it was signed out or replaced meanwhile; a switched session that is
+  discarded is signed out on the server.
+
+When a pending, refused or unconfirmed session cannot be cleared from persistence, the switch discards it from state and
+reports `failed`, but the stored session stays readable by other contexts, one of which may refresh it.
+
+```ts
+interface Workspace {
+    readonly workspace: string;
+}
+
+const api: SessionApi<SessionUser, PasswordCredentials, PendingAuthentication, unknown, Workspace> = {
+    ...createDefaultSessionApi(http),
+    switch: (input, refreshToken) => requestWorkspaceSwitch(http, input, refreshToken),
+};
+const outcome = await switchSession(state, { ...context, api }, { workspace: 'north' });
+
+if (outcome.kind === 'interactionRequired') {
+    showSecondFactor(outcome.pending);
+}
+```
+
+`requestWorkspaceSwitch` stands for the application's own request, which classifies its answer as above.
 
 ### React Native
 

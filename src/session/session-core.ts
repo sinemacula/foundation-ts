@@ -5,17 +5,17 @@
  * The latest explicit action wins: a sign-in discards its result once a later
  * sign-in, sign-out or clear has started, or a hydration started after it has
  * replaced the session, and a sign-out or clear removes whatever session is
- * then held unless a sign-in has landed since. A refresh or user fetch applies
- * only to the session it started on, and an access-token replacement only to
- * the session it names, which every rotation of it keeps, from this context or
- * another, and every other change replaces. Credential exchanges and
- * access-token replacements run one at a time under the exchange lock, across
- * every context sharing it, and a state's persistence operations one at a time,
- * each re-checking supersession before it writes. A stored snapshot of the held
- * sign-in at a higher revision only updates the tokens; any other version
- * replaces the session, or signs it out when the snapshot holds none or its
- * revision is lower, so a rotated pair that could not be persisted is never
- * traded back for the spent pair still stored.
+ * then held unless a sign-in has landed since. A refresh, switch or user fetch
+ * applies only to the session it started on, and an access-token replacement
+ * only to the session it names, which every rotation of it keeps, from this
+ * context or another, and every other change, a switch included, replaces.
+ * Credential exchanges and access-token replacements run one at a time under
+ * the exchange lock, across every context sharing it, and a state's persistence
+ * operations one at a time, each re-checking supersession before it writes. A
+ * stored snapshot of the held sign-in or switch at a higher revision only
+ * updates the tokens; any other version replaces the session, or signs it out
+ * when the snapshot holds none or its revision is lower, so a rotated pair that
+ * could not be persisted is never traded back for the spent pair still stored.
  *
  * @author      Ben Carey <bdmc@sinemacula.co.uk>
  * @copyright   2026 Sine Macula Limited
@@ -32,6 +32,8 @@ import type {
     PendingAuthentication,
     RefreshOutcome,
     RefreshResult,
+    SwitchOutcome,
+    SwitchResult,
 } from './session-outcomes';
 import { classifyRefreshError } from './session-outcomes';
 import type {
@@ -54,20 +56,21 @@ export interface SessionCoreContext<
     C = PasswordCredentials,
     P extends PendingAuthentication = PendingAuthentication,
     D = unknown,
+    S = never,
 > {
     /** The asynchronous store the session snapshot persists to. */
     readonly persistence: SessionPersistence;
 
     /** The session API gateway. */
-    readonly api: SessionApi<U, C, P, D>;
+    readonly api: SessionApi<U, C, P, D, S>;
 
     /** Resolve the stable device fingerprint. */
     readonly device: () => SessionDevice;
 
-    /** Create the lineage of a new sign-in: a non-empty string unique to it, such as a random UUID; not a secret. */
+    /** Create the lineage of a new sign-in or switch: a non-empty string unique to it, such as a random UUID; not a secret. */
     readonly createLineage: () => string;
 
-    /** Serialises every sign-in, refresh, sign-out and access-token replacement across the contexts sharing the persisted session, such as a Web Lock, and is never the persistence's own lock; a request that never settles holds every later exchange, so give the HTTP client a timeout that aborts it. Default: one in-process lock per state, which suffices only while one state uses the persisted session. */
+    /** Serialises every sign-in, refresh, switch, sign-out and access-token replacement across the contexts sharing the persisted session, such as a Web Lock, and is never the persistence's own lock; a request that never settles holds every later exchange, so give the HTTP client a timeout that aborts it. Default: one in-process lock per state, which suffices only while one state uses the persisted session. */
     readonly exchangeLock?: SessionLock;
 }
 
@@ -98,10 +101,10 @@ export interface AccessTokenReplacement {
  * The bookkeeping the transitions keep for one state.
  */
 interface Ledger {
-    /** Advanced by every sign-in that installs a session and every reset. */
+    /** Advanced by every sign-in or switch that installs a session and every reset. */
     epoch: object;
 
-    /** The session refreshes, user fetches and access-token replacements belong to, kept across a rotation and replaced by any other change. */
+    /** The session refreshes, switches, user fetches and access-token replacements belong to, kept across a rotation and replaced by any other change. */
     session: object;
 
     /** The identity of the session the state holds, kept until that session is replaced or cleared. */
@@ -215,9 +218,61 @@ interface Refresh {
 }
 
 /**
+ * A switch, as captured when it was called.
+ */
+interface Switch {
+    /** The lineage of the session the switch started on. */
+    readonly from: string;
+
+    /** The lineage the switched session is persisted under. */
+    readonly lineage: string;
+
+    /** Whether the session the switch started on is still held, and the sign-in attempt then current. */
+    readonly turn: Turn;
+}
+
+/**
+ * What settling a switch's answer came to, before a switched session that is
+ * not kept is signed out.
+ */
+type SwitchSettlement<P extends PendingAuthentication> =
+    | Installed
+    | Exclude<SwitchOutcome<P>, Record<'kind', 'switched' | 'switchedWithoutUser' | 'superseded'>>
+    | {
+          /** The switch was superseded once it had asked the server. */
+          readonly kind: 'overtaken';
+
+          /** The tokens the server issued, or null when it issued none. */
+          readonly issued: SessionTokens | null;
+      }
+    | {
+          /** The switched session could not be persisted. */
+          readonly kind: 'unpersisted';
+
+          /** The persistence failure. */
+          readonly error: unknown;
+
+          /** The tokens the server issued. */
+          readonly issued: SessionTokens;
+      };
+
+/**
  * A refresh outcome that hands no pending session back.
  */
 type NonPendingRefreshOutcome = Exclude<RefreshOutcome, Record<'kind', 'interactionRequired'>>;
+
+/**
+ * What an exchange reports instead of asking the server.
+ */
+type Unasked =
+    | typeof SUPERSEDED
+    | {
+          /** The exchange failed before asking the server. */
+          readonly kind: 'failed';
+
+          /** The underlying failure. */
+          readonly error: unknown;
+      };
 
 const AUTHENTICATED = { kind: 'authenticated' } as const;
 const SUPERSEDED = { kind: 'superseded' } as const;
@@ -225,6 +280,7 @@ const REFRESHED = { kind: 'refreshed' } as const;
 const REPLACED = { kind: 'replaced' } as const;
 const SAVED = { kind: 'saved' } as const;
 const ADOPTED = { kind: 'adopted' } as const;
+const SWITCHED = { kind: 'switched' } as const;
 
 /**
  * What persisting a rotated pair came to: saved and applied, superseded, or the
@@ -269,8 +325,8 @@ export function createInitialSessionState<U extends SessionUser = SessionUser>()
  * refetches it with {@link rehydrateSessionUser} once hydration has settled.
  * While the state holds a rotated pair that could not be persisted, hydration
  * retries persisting it instead. A persistence failure propagates. Installing a
- * sign-in's session, or signing out or clearing this state, after the call
- * supersedes the hydration; adopting a persisted snapshot does not.
+ * sign-in's or switch's session, or signing out or clearing this state, after
+ * the call supersedes the hydration; adopting a persisted snapshot does not.
  */
 export async function hydrateSession<U extends SessionUser, C>(
     state: SessionState<U>,
@@ -426,6 +482,76 @@ export async function refreshSession<U extends SessionUser, C, P extends Pending
 }
 
 /**
+ * Exchange the held session for another of the person's accounts or tenants,
+ * named by the input, then load its user.
+ *
+ * Under the exchange lock the state first catches up with persistence, adopting
+ * a rotation another context persisted or persisting a rotated pair it could
+ * not, so the newest refresh token is presented; another session found instead
+ * supersedes the switch, and a failed read or write fails it, without a
+ * request. The destination's session is persisted over the session presented
+ * and any later rotation of it, then installed under a new lineage, so every
+ * context treats it as another session and loads its user again, and work
+ * captured against the earlier session is superseded; when it cannot be
+ * persisted, it is signed out on the server and the state reset. A pending
+ * answer, a refused refresh credential, or an answer that does not confirm
+ * whether the server switched clears the session from state and persistence
+ * without a server sign-out; a refused destination, or a failure that proves
+ * the server did not switch, keeps it. The user is loaded once the lock is
+ * released, and the switched session kept when that fails.
+ *
+ * A switch applies only to the session it started on: once that is replaced or
+ * signed out, in this context or by adopting another context's session, the
+ * answer is discarded, and a switched session signed out on the server once the
+ * persistence operations the state has queued settle, the lock held until then.
+ * When a pending, refused or unconfirmed session cannot be cleared from
+ * persistence, it stays readable by other contexts, one of which may refresh it
+ * once the lock is released.
+ *
+ * @throws {@link SessionError} when the gateway cannot switch or the context
+ * creates an empty lineage, before anything is sent
+ */
+export async function switchSession<U extends SessionUser, C, P extends PendingAuthentication, D, S>(
+    state: SessionState<U>,
+    context: SessionCoreContext<NoInfer<U>, C, P, D, S>,
+    input: NoInfer<S>,
+): Promise<SwitchOutcome<P>> {
+    const { api } = context;
+    const request = api.switch?.bind(api);
+
+    if (request === undefined) {
+        throw new SessionError('The session gateway cannot switch sessions.');
+    }
+
+    const lineage = createLineage(context);
+    const scope = scopeOf(state, context);
+    const { ledger } = scope;
+    const session = ledger.session;
+    const from = ledger.lineage;
+
+    if (from === null) {
+        return SUPERSEDED;
+    }
+
+    const change: Switch = {
+        from,
+        lineage,
+        turn: { isCurrent: () => ledger.session === session, attempt: ledger.signInAttempt },
+    };
+    let exchanged: Installed | Exclude<SwitchOutcome<P>, Record<'kind', 'switched' | 'switchedWithoutUser'>>;
+
+    try {
+        exchanged = await exchangeLockOf(context, ledger).run(() =>
+            exchangeSwitch(scope, api, change, refreshToken => request(input, refreshToken)),
+        );
+    } catch (error) {
+        return { kind: 'failed', error };
+    }
+
+    return exchanged.kind === 'installed' ? loadSwitchedUser(state, api, exchanged) : exchanged;
+}
+
+/**
  * Replace the access token of the session the state holds with one issued for
  * it, keeping its refresh token.
  *
@@ -549,8 +675,8 @@ export async function rehydrateSessionUser<U extends SessionUser, C>(
 /**
  * Identify the session the state holds, so a consumer can tell a rotation of
  * one session from its replacement. The identity is kept across every rotation,
- * including one adopted from another context, and is new for every sign-in and
- * every other session adopted.
+ * including one adopted from another context, and is new for every sign-in,
+ * every switch and every other session adopted.
  *
  * @returns the session's identity, or null when the state holds no session
  */
@@ -770,18 +896,272 @@ function reconcile(scope: Scope, refresh: Refresh): Promise<NonPendingRefreshOut
 }
 
 /**
- * Persist a rotated pair a refresh could not persist, before asking the server
- * again.
+ * Persist a rotated pair a refresh could not persist, before an exchange asks
+ * the server again.
  *
- * @returns what the refresh reports, or null when the server is to be asked
+ * @returns what the exchange reports, or null when the server is to be asked
  */
-async function retryUnsaved(scope: Scope, turn: Turn): Promise<NonPendingRefreshOutcome | null> {
+async function retryUnsaved(scope: Scope, turn: Turn): Promise<Unasked | null> {
     const { ledger } = scope;
     const retried = await ledger.operations.run(() =>
         ledger.unsaved === null ? Promise.resolve(SAVED) : storeRotation(scope, turn, ledger.version, ledger.unsaved),
     );
 
     return isApplied(retried) ? null : retried;
+}
+
+/**
+ * Switch while holding the exchange lock: bring the state in line with the
+ * persisted session, ask the server, settle its answer, then sign out a
+ * switched session that is not kept.
+ */
+async function exchangeSwitch<P extends PendingAuthentication>(
+    scope: Scope,
+    api: Pick<SessionApi, 'logout'>,
+    change: Switch,
+    send: (refreshToken: string | null) => Promise<SwitchResult<P>>,
+): Promise<Installed | Exclude<SwitchOutcome<P>, Record<'kind', 'switched' | 'switchedWithoutUser'>>> {
+    const { state, ledger } = scope;
+    const { turn } = change;
+    const settled = await (ledger.unsaved === null ? catchUp(scope, turn) : retryUnsaved(scope, turn));
+
+    if (settled !== null) {
+        return settled;
+    }
+
+    if (!turn.isCurrent()) {
+        return SUPERSEDED;
+    }
+
+    const result = await requestSwitch(send, state.refreshToken);
+    const settlement = await ledger.operations.run(() => settleSwitch(scope, change, result));
+
+    if (settlement.kind === 'unpersisted' && turn.isCurrent()) {
+        await reset(scope).catch(() => undefined);
+        await relinquish(api, settlement.issued);
+
+        return { kind: 'failed', error: settlement.error };
+    }
+
+    if (settlement.kind !== 'overtaken' && settlement.kind !== 'unpersisted') {
+        return settlement;
+    }
+
+    await overtaken(ledger);
+
+    if (settlement.issued !== null) {
+        await relinquish(api, settlement.issued);
+    }
+
+    return SUPERSEDED;
+}
+
+/**
+ * Read the persisted snapshot before a switch, adopting a rotation of the held
+ * session so its newest refresh token is presented.
+ *
+ * @returns what the switch reports, or null when the server is to be asked
+ */
+function catchUp(scope: Scope, turn: Turn): Promise<Unasked | null> {
+    return scope.ledger.operations.run(async () => {
+        let snapshot: SessionSnapshot;
+
+        try {
+            snapshot = await scope.persistence.load();
+        } catch (error) {
+            return { kind: 'failed', error };
+        }
+
+        if (!turn.isCurrent()) {
+            return SUPERSEDED;
+        }
+
+        adopt(scope, snapshot, turn.attempt);
+
+        return turn.isCurrent() ? null : SUPERSEDED;
+    });
+}
+
+/**
+ * Ask the gateway for a switch, a thrown failure leaving unconfirmed whether
+ * the server switched.
+ */
+async function requestSwitch<P extends PendingAuthentication>(
+    send: (refreshToken: string | null) => Promise<SwitchResult<P>>,
+    refreshToken: string | null,
+): Promise<SwitchResult<P>> {
+    try {
+        return await send(refreshToken);
+    } catch (error) {
+        return { kind: 'unconfirmed', error };
+    }
+}
+
+/**
+ * Persist what the server answered a switch, unless the switch has been
+ * superseded since it asked.
+ */
+function settleSwitch<P extends PendingAuthentication>(
+    scope: Scope,
+    change: Switch,
+    result: SwitchResult<P>,
+): Promise<SwitchSettlement<P>> {
+    if (!change.turn.isCurrent()) {
+        return Promise.resolve({ kind: 'overtaken', issued: result.kind === 'switched' ? result.tokens : null });
+    }
+
+    if (result.kind === 'switched') {
+        return installSwitched(scope, change, result.tokens);
+    }
+
+    if (result.kind === 'destinationRefused' || result.kind === 'retryable' || result.kind === 'failed') {
+        return Promise.resolve(result);
+    }
+
+    return endSwitched(scope, change, result);
+}
+
+/**
+ * Persist the destination's session over the session a switch presented, then
+ * install it under its own lineage.
+ */
+async function installSwitched(scope: Scope, change: Switch, tokens: SessionTokens): Promise<SwitchSettlement<never>> {
+    const { state, ledger, persistence } = scope;
+    const switched: PersistedSession = { lineage: change.lineage, tokens };
+    let saved: SessionVersion | null;
+
+    try {
+        saved = await supplant(scope, change, switched.lineage, expected => persistence.saveIf(expected, switched));
+    } catch (error) {
+        return { kind: 'unpersisted', error, issued: tokens };
+    }
+
+    if (saved === null) {
+        return { kind: 'overtaken', issued: tokens };
+    }
+
+    const session = replaceSession(state, ledger, switched);
+
+    advance(ledger);
+
+    return { kind: 'installed', isCurrent: () => ledger.session === session };
+}
+
+/**
+ * Clear a session a switch left pending, refused or possibly moved from
+ * persistence, then from state. When it cannot be cleared it is still discarded
+ * from state, and the failure reported.
+ *
+ * @returns the answer, superseded once another session was adopted instead, or
+ * the failure to clear it
+ */
+async function endSwitched<P extends PendingAuthentication>(
+    scope: Scope,
+    change: Switch,
+    answer: Extract<SwitchResult<P>, Record<'kind', 'interactionRequired' | 'rejected' | 'unconfirmed'>>,
+): Promise<SwitchSettlement<P>> {
+    const { state, ledger, persistence } = scope;
+    let cleared: SessionVersion | null;
+
+    try {
+        cleared = await supplant(scope, change, null, expected => persistence.clearIf(expected));
+    } catch (error) {
+        if (!change.turn.isCurrent()) {
+            return { kind: 'overtaken', issued: null };
+        }
+
+        // The version is kept, so the stored session is never re-adopted.
+        replaceSession(state, ledger, null);
+
+        return { kind: 'failed', error };
+    }
+
+    if (cleared === null) {
+        return { kind: 'overtaken', issued: null };
+    }
+
+    replaceSession(state, ledger, null);
+
+    return answer;
+}
+
+/**
+ * Write over the session a switch presented, and again over each later rotation
+ * of it persisted meanwhile, adopting any other session persisted instead. The
+ * version written is recorded even once the switch is superseded.
+ *
+ * @param lineage - the lineage the write stores, or null for a clear
+ * @param write - the conditional write, given the version it expects
+ * @returns the version written while the switch still applies, otherwise null
+ */
+async function supplant(
+    scope: Scope,
+    change: Switch,
+    lineage: string | null,
+    write: (expected: SessionVersion) => Promise<SessionSaveResult | SessionClearResult>,
+): Promise<SessionVersion | null> {
+    const { ledger } = scope;
+    const { turn } = change;
+
+    while (turn.isCurrent()) {
+        const result = await write(ledger.version);
+
+        if (result.status !== 'changed') {
+            ledger.version = { revision: result.revision, lineage };
+
+            return turn.isCurrent() ? ledger.version : null;
+        }
+
+        const current = versionOf(result.current);
+
+        if (current.lineage !== change.from || current.revision <= ledger.version.revision) {
+            if (turn.isCurrent()) {
+                adopt(scope, result.current, turn.attempt);
+            }
+
+            return null;
+        }
+
+        ledger.version = current;
+    }
+
+    return null;
+}
+
+/**
+ * Load the user of a switched session once the exchange lock is released, so a
+ * refresh its request triggers can run.
+ */
+async function loadSwitchedUser<U extends SessionUser>(
+    state: SessionState<U>,
+    api: Pick<SessionApi<U>, 'currentUser'>,
+    installed: Installed,
+): Promise<SwitchOutcome<never>> {
+    try {
+        const user = await api.currentUser();
+
+        if (!installed.isCurrent()) {
+            return SUPERSEDED;
+        }
+
+        state.user = user;
+
+        return SWITCHED;
+    } catch (error) {
+        return installed.isCurrent() ? { kind: 'switchedWithoutUser', error } : SUPERSEDED;
+    }
+}
+
+/**
+ * Sign out on the server a session issued to an exchange that discarded it,
+ * which no context holds, swallowing a failure.
+ */
+async function relinquish(api: Pick<SessionApi, 'logout'>, tokens: SessionTokens): Promise<void> {
+    try {
+        await api.logout(tokens);
+    } catch {
+        // The server session is left to expire.
+    }
 }
 
 /**
@@ -1133,7 +1513,7 @@ function heldTokens(state: SessionState<SessionUser>): SessionTokens | null {
 }
 
 /**
- * Create and check the lineage of a new sign-in.
+ * Create and check the lineage of a new sign-in or switch.
  *
  * @throws {@link SessionError} when it is not a non-empty string
  */

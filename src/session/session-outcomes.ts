@@ -1,5 +1,6 @@
 /**
- * Sign-in and refresh results, core outcomes, and the refresh-failure policy.
+ * Sign-in, refresh and switch results, core outcomes, and the refresh-failure
+ * policy.
  *
  * @author      Ben Carey <bdmc@sinemacula.co.uk>
  * @copyright   2026 Sine Macula Limited
@@ -101,6 +102,64 @@ export type RefreshResult<P extends PendingAuthentication = PendingAuthenticatio
       };
 
 /**
+ * A gateway's answer to a switch. The `retryable` and `failed` members prove
+ * the server did not switch; an outcome that cannot is `unconfirmed`.
+ */
+export type SwitchResult<P extends PendingAuthentication = PendingAuthentication> =
+    | {
+          /** The server switched the session and issued its tokens. */
+          readonly kind: 'switched';
+
+          /** The issued tokens. */
+          readonly tokens: SessionTokens;
+      }
+    | {
+          /** The destination needs a further step, and the session is pending. */
+          readonly kind: 'interactionRequired';
+
+          /** The pending session. */
+          readonly pending: P;
+      }
+    | {
+          /** The refresh credential was refused, or none was held. */
+          readonly kind: 'rejected';
+
+          /** The underlying failure. */
+          readonly error: unknown;
+
+          /** Why the refresh credential was refused, when known. */
+          readonly reason?: RefreshRejectionReason;
+      }
+    | {
+          /** The destination was refused, and the session left as it was. */
+          readonly kind: 'destinationRefused';
+
+          /** The underlying failure. */
+          readonly error: unknown;
+      }
+    | {
+          /** The server did not switch: a transient refusal such as a 408 or 429, or a failure before sending. */
+          readonly kind: 'retryable';
+
+          /** The underlying failure. */
+          readonly error: unknown;
+      }
+    | {
+          /** The server did not switch: any other error the API answered, or a failure before sending. */
+          readonly kind: 'failed';
+
+          /** The underlying failure. */
+          readonly error: unknown;
+      }
+    | {
+          /** The server may have switched: the answer was lost, came from a proxy such as a 502 or 504, or could not be read. */
+          readonly kind: 'unconfirmed';
+
+          /** The underlying failure. */
+          readonly error: unknown;
+      };
+
+/**
  * What a sign-in through the session core did.
  */
 export type LoginOutcome<P extends PendingAuthentication = PendingAuthentication> =
@@ -167,6 +226,93 @@ export type RefreshOutcome<P extends PendingAuthentication = PendingAuthenticati
       }
     | {
           /** The refresh did not apply to the session the state holds. */
+          readonly kind: 'superseded';
+      };
+
+/**
+ * What a switch through the session core did.
+ *
+ * - `switched`: the destination's session was persisted and installed under a
+ *   new identity, and its user loaded
+ * - `switchedWithoutUser`: as `switched`, but the user could not be loaded; the
+ *   state holds no user, so load it again rather than switching again
+ * - `interactionRequired`: the session was cleared from state and persistence,
+ *   without a server sign-out, and the pending session is handed back
+ * - `rejected`: the refresh credential was refused and the session cleared,
+ *   with the gateway's `reason` when known
+ * - `destinationRefused`: the session is kept
+ * - `retryable`: the session is kept; a later switch may succeed
+ * - `unconfirmed`: the server may have switched, so the session was cleared
+ *   from state and persistence, without a server sign-out; sign in again
+ * - `failed`: the session is kept when nothing was sent or the server proved it
+ *   did not switch; the state was reset, and the destination's session signed
+ *   out on the server, when that could not be persisted; and the session was
+ *   discarded from state when a pending, refused or unconfirmed session could
+ *   not be cleared from persistence, reporting that failure
+ * - `superseded`: the state held no session, or the one the switch started on
+ *   was replaced or signed out meanwhile, by this context or by adopting
+ *   another context's session; an answer that arrived first is discarded, a
+ *   switched session signed out on the server
+ */
+export type SwitchOutcome<P extends PendingAuthentication = PendingAuthentication> =
+    | {
+          /** The state holds the destination's session and its user. */
+          readonly kind: 'switched';
+      }
+    | {
+          /** The state holds the destination's session, without its user. */
+          readonly kind: 'switchedWithoutUser';
+
+          /** Why the user could not be loaded. */
+          readonly error: unknown;
+      }
+    | {
+          /** The destination needs a further step, and the session was cleared. */
+          readonly kind: 'interactionRequired';
+
+          /** The pending session. */
+          readonly pending: P;
+      }
+    | {
+          /** The refresh credential was refused, and the session cleared. */
+          readonly kind: 'rejected';
+
+          /** The underlying failure. */
+          readonly error: unknown;
+
+          /** Why the refresh credential was refused, when known. */
+          readonly reason?: RefreshRejectionReason;
+      }
+    | {
+          /** The destination was refused, and the session kept. */
+          readonly kind: 'destinationRefused';
+
+          /** The underlying failure. */
+          readonly error: unknown;
+      }
+    | {
+          /** The server did not switch, and the session was kept. */
+          readonly kind: 'retryable';
+
+          /** The underlying failure. */
+          readonly error: unknown;
+      }
+    | {
+          /** The server may have switched, and the session was cleared. */
+          readonly kind: 'unconfirmed';
+
+          /** The underlying failure. */
+          readonly error: unknown;
+      }
+    | {
+          /** The switch failed. */
+          readonly kind: 'failed';
+
+          /** The underlying failure. */
+          readonly error: unknown;
+      }
+    | {
+          /** The switch did not apply to the session the state holds. */
           readonly kind: 'superseded';
       };
 

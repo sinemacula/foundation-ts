@@ -5,7 +5,7 @@
  * @copyright   2026 Sine Macula Limited
  */
 
-import type { LoginResult, PendingAuthentication, RefreshResult } from './session-outcomes';
+import type { LoginResult, PendingAuthentication, RefreshResult, SwitchResult } from './session-outcomes';
 import type { SessionTokens } from './session-tokens';
 import type { SessionUser } from './session-user';
 
@@ -32,15 +32,16 @@ export interface PasswordCredentials {
 }
 
 /**
- * Typed access to the session endpoints. Sign-in, refresh and sign-out run
- * while the session core holds its exchange lock, so none of them may trigger a
- * refresh.
+ * Typed access to the session endpoints. Sign-in, refresh, switch and sign-out
+ * run while the session core holds its exchange lock, so none of them may
+ * trigger a refresh.
  */
 export interface SessionApi<
     U extends SessionUser = SessionUser,
     C = PasswordCredentials,
     P extends PendingAuthentication = PendingAuthentication,
     D = unknown,
+    S = never,
 > {
     /**
      * Exchange credentials and a device fingerprint for a session.
@@ -63,6 +64,22 @@ export interface SessionApi<
      * when none is held (as when the refresh credential travels in a cookie)
      */
     refresh(refreshToken: string | null): Promise<RefreshResult<P>>;
+
+    /**
+     * Exchange the held session for another of the person's accounts or
+     * tenants, authenticated by its refresh credential. Implementations return
+     * classified results rather than throwing. `retryable` and `failed` mean
+     * the server provably did not switch: an error the API itself answered (a
+     * 408 or 429 retryable, any other refusal failed) or a failure before the
+     * request was sent. Anything else that is not an answer, such as a proxy's
+     * 502 or 504, a timeout or a success response that cannot be read, is
+     * `unconfirmed`, and so is a throw.
+     *
+     * @param input - the destination, in the application's own terms
+     * @param refreshToken - the refresh token from the current session, or null
+     * when none is held (as when the refresh credential travels in a cookie)
+     */
+    switch?(input: S, refreshToken: string | null): Promise<SwitchResult<P>>;
 
     /**
      * Invalidate the given session server-side, authenticating with its own
