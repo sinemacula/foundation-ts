@@ -2130,6 +2130,16 @@ describe('refreshSession', () => {
         expect(persistence.operations).toStrictEqual(['load', 'save@1:access-b', 'load']);
     });
 
+    it('serialises refreshes whose rotation keeps the access token, the later one taking it without a request', async () => {
+        const { state, api, context } = await signedIn(tokens('a'));
+        api.refreshes.push({ kind: 'refreshed', tokens: tokens('b', { accessToken: 'access-a' }) });
+
+        const results = await Promise.all([refreshSession(state, context), refreshSession(state, context)]);
+
+        expect(results).toStrictEqual([{ kind: 'refreshed' }, { kind: 'refreshed' }]);
+        expect(api.refreshCalls).toStrictEqual(['refresh-a']);
+    });
+
     it('keeps the new pair in memory and reports a failure when it cannot be persisted', async () => {
         const { state, api, persistence, context } = await signedIn(tokens('a'));
         const failure = new Error('quota');
@@ -2252,6 +2262,38 @@ describe('refreshSession', () => {
         expect(api.refreshCalls).toStrictEqual(['refresh-a']);
         expect(persistence.operations).toStrictEqual(['load', 'save@1:access-b', 'save@1:access-b', 'clear@2']);
         expect(persistence.snapshot).toStrictEqual({ revision: 3, session: null });
+    });
+
+    it('asks the server again when an earlier refresh persisted the unsaved pair it held, then failed', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const error = new NetworkError('offline');
+        persistence.saveFailure = new Error('quota');
+        await replaceAccessToken(state, context, stepUp(state));
+        api.refreshes.push({ kind: 'retryable', error }, { kind: 'refreshed', tokens: tokens('b') });
+
+        const outcomes = await Promise.all([refreshSession(state, context), refreshSession(state, context)]);
+
+        expect(outcomes).toStrictEqual([{ kind: 'retryable', error }, { kind: 'refreshed' }]);
+        expect(api.refreshCalls).toStrictEqual(['refresh-a', 'refresh-a']);
+        expect(persistence.operations).toStrictEqual(['save@1:stepped', 'save@1:stepped', 'load', 'save@2:access-b']);
+        expect(tokensOf(state)).toStrictEqual(tokens('b'));
+    });
+
+    it('lets one rotation satisfy every refresh called while a pair was unsaved', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        persistence.saveFailure = new Error('quota');
+        await replaceAccessToken(state, context, stepUp(state));
+        api.refreshes.push({ kind: 'refreshed', tokens: tokens('b') }, { kind: 'refreshed', tokens: tokens('c') });
+
+        const outcomes = await Promise.all([
+            refreshSession(state, context),
+            refreshSession(state, context),
+            refreshSession(state, context),
+        ]);
+
+        expect(outcomes).toStrictEqual([{ kind: 'refreshed' }, { kind: 'refreshed' }, { kind: 'refreshed' }]);
+        expect(api.refreshCalls).toStrictEqual(['refresh-a']);
+        expect(tokensOf(state)).toStrictEqual(tokens('b'));
     });
 
     it('clears a refused session at the revision its retried save produced', async () => {

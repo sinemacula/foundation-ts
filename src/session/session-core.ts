@@ -119,8 +119,11 @@ interface Ledger {
     /** The persisted version the state is based on. */
     version: SessionVersion;
 
-    /** The rotated session the state holds that could not be persisted, or null. */
+    /** The pair the state holds that could not be persisted, or null. */
     unsaved: PersistedSession | null;
+
+    /** The last pair the state persisted, at the revision it was persisted at, or null. */
+    saved: SessionSnapshot | null;
 
     /** Runs the state's persistence operations one at a time. */
     readonly operations: InProcessSessionLock;
@@ -209,6 +212,9 @@ interface Refresh {
 
     /** The lineage of the session being refreshed. */
     readonly lineage: string;
+
+    /** The pair the state held that could not be persisted, or null. */
+    readonly unsaved: PersistedSession | null;
 
     /** Whether the refreshed session is still held, and the sign-in attempt then current. */
     readonly turn: Turn;
@@ -379,25 +385,26 @@ export async function loginWithCredentials<
  * Exchange the refresh credential for a new session.
  *
  * Under the exchange lock the persisted snapshot is read first: a version
- * another context wrote since the call is adopted instead of presenting a token
- * that may be spent, and a failed read reports the failure without a request. A
- * rotated pair is persisted before it is applied; when it cannot be persisted
- * it is kept in state all the same, since the server has spent the old pair,
- * and the next refresh persists it before asking the server, reporting the
- * failure while it still cannot. A refusal, or a return to pending
- * authentication, clears the session unless another context has meanwhile
- * persisted a newer one, which is adopted instead; a failure to clear it is
- * reported as such. A transient or other failure keeps the tokens. A signed-out
- * state makes no request. A refresh superseded after it asked the server holds
- * the exchange lock until the persistence operations the state has queued
- * settle, so no other exchange reads the store before the sign-out or clear
- * that superseded it has been persisted or has failed. A rotation that could
- * not be persisted, or that was discarded for a sign-out or clear whose write
- * then failed, is invisible to other contexts, so one of them presenting the
- * spent token after the server's grace window can still get the session
- * revoked. Likewise, when a sign-in's session is held by no context and neither
- * clearing the stored session nor signing that session out succeeds, a refresh
- * can present its cookie for the stored session.
+ * written since the call is adopted instead of presenting a token that may be
+ * spent, unless it only persisted the pair the state held at the call, and a
+ * failed read reports the failure without a request. A rotated pair is
+ * persisted before it is applied; when it cannot be persisted it is kept in
+ * state all the same, since the server has spent the old pair, and the next
+ * refresh persists it before asking the server, reporting the failure while it
+ * still cannot. A refusal, or a return to pending authentication, clears the
+ * session unless another context has meanwhile persisted a newer one, which is
+ * adopted instead; a failure to clear it is reported as such. A transient or
+ * other failure keeps the tokens. A signed-out state makes no request. A
+ * refresh superseded after it asked the server holds the exchange lock until
+ * the persistence operations the state has queued settle, so no other exchange
+ * reads the store before the sign-out or clear that superseded it has been
+ * persisted or has failed. A rotation that could not be persisted, or that was
+ * discarded for a sign-out or clear whose write then failed, is invisible to
+ * other contexts, so one of them presenting the spent token after the server's
+ * grace window can still get the session revoked. Likewise, when a sign-in's
+ * session is held by no context and neither clearing the stored session nor
+ * signing that session out succeeds, a refresh can present its cookie for the
+ * stored session.
  */
 export async function refreshSession<U extends SessionUser, C, P extends PendingAuthentication = PendingAuthentication>(
     state: SessionState<U>,
@@ -415,6 +422,7 @@ export async function refreshSession<U extends SessionUser, C, P extends Pending
     const refresh: Refresh = {
         started: ledger.version,
         lineage,
+        unsaved: ledger.unsaved,
         turn: { isCurrent: () => ledger.session === session, attempt: ledger.signInAttempt },
     };
 
@@ -739,7 +747,8 @@ function overtaken(ledger: Ledger): Promise<typeof SUPERSEDED> {
 
 /**
  * Read the persisted snapshot before a refresh, adopting a version written
- * since the refresh was called instead of asking the server.
+ * since the refresh was called, other than one that only persisted the pair it
+ * held, instead of asking the server.
  *
  * @returns what the refresh reports, or null when the server is to be asked
  */
@@ -755,7 +764,13 @@ function reconcile(scope: Scope, refresh: Refresh): Promise<NonPendingRefreshOut
             return { kind: 'failed', error };
         }
 
-        if (isSameVersion(versionOf(snapshot), refresh.started)) {
+        const version = versionOf(snapshot);
+        const { saved } = scope.ledger;
+
+        if (
+            isSameVersion(version, refresh.started) ||
+            (saved?.session === refresh.unsaved && isSameVersion(version, versionOf(saved)))
+        ) {
             return null;
         }
 
@@ -918,6 +933,7 @@ async function saveRotation(
 
     if (result.status === 'saved') {
         ledger.version = { revision: result.revision, lineage: rotation.lineage };
+        ledger.saved = { revision: result.revision, session: rotation };
     }
 
     if (!turn.isCurrent()) {
@@ -1203,6 +1219,7 @@ function ledgerOf(state: object): Ledger {
         signIn: null,
         version: { revision: 0, lineage: null },
         unsaved: null,
+        saved: null,
         operations: new InProcessSessionLock(),
         exchange: new InProcessSessionLock(),
         rehydration: null,
