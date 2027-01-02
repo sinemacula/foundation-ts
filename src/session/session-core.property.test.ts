@@ -26,17 +26,33 @@ import {
     rehydrateSessionUser,
     replaceAccessToken,
     sessionIdentity,
+    switchSession,
 } from './session-core';
+import type { PendingAuthentication } from './session-outcomes';
 import type { SessionClearResult, SessionPersistence, SessionSaveResult, SessionSnapshot } from './session-persistence';
 import type { SessionState } from './session-state';
 import type { SessionTokens } from './session-tokens';
+import type { SessionUser } from './session-user';
 import { FakeAuthServer } from './test-support/fake-auth-server';
 
 /** A context of the two. */
 type Who = 'a' | 'b';
 
+/** Where a switch goes: an account, or one the server leaves pending, refuses or loses the answer for. */
+type Destination = 'north' | 'south' | 'gated' | 'closed' | 'lost';
+
 /** A transition one context can make. */
-type Operation = 'hydrate' | 'alice' | 'bob' | 'refused' | 'refresh' | 'stepUp' | 'logout' | 'clear' | 'rehydrate';
+type Operation =
+    | 'hydrate'
+    | 'alice'
+    | 'bob'
+    | 'refused'
+    | 'refresh'
+    | 'stepUp'
+    | 'logout'
+    | 'clear'
+    | 'rehydrate'
+    | Destination;
 
 /** A generated step. */
 interface Step {
@@ -83,7 +99,7 @@ interface Party {
     readonly state: SessionState;
 
     /** The context its transitions run with. */
-    readonly context: SessionCoreContext;
+    readonly context: SessionCoreContext<SessionUser, PasswordCredentials, PendingAuthentication, unknown, Destination>;
 }
 
 const REFRESH_TOKEN_SESSION = /^refresh-(s\d+)-/u;
@@ -166,6 +182,7 @@ class World {
             graceMs,
             transport,
             accessTtlMs: Number.MAX_SAFE_INTEGER,
+            destinations: { gated: 'pending', closed: 'refused', lost: 'lost' },
         });
         this.parties = {
             a: this.#party('a', exchangeLock, createLineage),
@@ -230,6 +247,13 @@ class World {
             case 'stepUp':
                 this.#start(this.#stepUp(who));
                 break;
+            case 'north':
+            case 'south':
+            case 'gated':
+            case 'closed':
+            case 'lost':
+                this.#start(switchSession(state, context, operation));
+                break;
             default:
                 this.#start(loginWithCredentials(state, context, CREDENTIALS[operation]));
         }
@@ -293,13 +317,13 @@ class World {
     }
 
     /**
-     * Assert every loaded user belongs to the session that issued its state's
-     * access token.
+     * Assert every loaded user is the account its state's access token was
+     * issued to act as.
      */
     expectUsersOwnTheirSessions(): void {
         for (const { state } of Object.values(this.parties)) {
             if (state.user !== null) {
-                expect(this.server.issuerOf(state.accessToken)?.owner).toBe(state.user.id);
+                expect(this.server.principalOf(state.accessToken)).toBe(state.user.id);
             }
         }
     }
@@ -466,6 +490,11 @@ const command: fc.Arbitrary<Command> = fc.oneof(
                 ...repeat('refresh', 5),
                 ...repeat('stepUp', 2),
                 ...repeat('rehydrate', 2),
+                ...repeat('north', 2),
+                ...repeat('south', 2),
+                'gated',
+                'closed',
+                'lost',
                 'logout',
                 'clear',
             ),

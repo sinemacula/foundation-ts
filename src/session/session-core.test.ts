@@ -3128,6 +3128,100 @@ describe('switchSession', () => {
         expect(state.user).toStrictEqual(BOB);
     });
 
+    it.each<[string, (fixture: SharedFixture) => void, SwitchOutcome, SessionState, SessionState]>([
+        [
+            'switched',
+            ({ api }) => {
+                api.switches.push(switched('b'));
+                api.users.push(BOB);
+            },
+            { kind: 'switched' },
+            { ...tokens('b'), user: BOB },
+            { ...tokens('b'), user: null },
+        ],
+        [
+            'switched without its user',
+            ({ api }) => {
+                api.switches.push(switched('b'));
+                api.users.push(new NetworkError('offline'));
+            },
+            { kind: 'switchedWithoutUser', error: new NetworkError('offline') },
+            { ...tokens('b'), user: null },
+            { ...tokens('b'), user: null },
+        ],
+        [
+            'left pending',
+            ({ api }) => api.switches.push({ kind: 'interactionRequired', pending: PENDING }),
+            { kind: 'interactionRequired', pending: PENDING },
+            createInitialSessionState(),
+            createInitialSessionState(),
+        ],
+        [
+            'rejected',
+            ({ api }) => api.switches.push(REJECTED),
+            REJECTED,
+            createInitialSessionState(),
+            createInitialSessionState(),
+        ],
+        [
+            'unconfirmed',
+            ({ api }) => api.switches.push(new NetworkError('offline')),
+            { kind: 'unconfirmed', error: new NetworkError('offline') },
+            createInitialSessionState(),
+            createInitialSessionState(),
+        ],
+        ...(['destinationRefused', 'retryable', 'failed'] as const).map(
+            (kind): [string, (fixture: SharedFixture) => void, SwitchOutcome, SessionState, SessionState] => [
+                kind,
+                ({ api }) => api.switches.push({ kind, error: new HttpError(403, 'Forbidden.') }),
+                { kind, error: new HttpError(403, 'Forbidden.') },
+                { ...tokens('a'), user: ALICE },
+                { ...tokens('a'), user: ALICE },
+            ],
+        ),
+        [
+            'failed to persist',
+            ({ api, persistence }) => {
+                api.switches.push(switched('b'));
+                persistence.saveFailure = new Error('quota');
+            },
+            { kind: 'failed', error: new Error('quota') },
+            createInitialSessionState(),
+            createInitialSessionState(),
+        ],
+        [
+            'failed to clear',
+            ({ api, persistence }) => {
+                api.switches.push(REJECTED);
+                persistence.clearFailure = new Error('unavailable');
+            },
+            { kind: 'failed', error: new Error('unavailable') },
+            createInitialSessionState(),
+            { ...tokens('a'), user: ALICE },
+        ],
+        [
+            'superseded',
+            ({ persistence }) => persistence.write(tokens('c')),
+            { kind: 'superseded' },
+            { ...tokens('c'), user: null },
+            { ...tokens('c'), user: null },
+        ],
+    ])(
+        'leaves another context sharing the store in step once %s',
+        async (_label, arrange, outcome, expected, adopted) => {
+            const fixture = await twoSignedIn(tokens('a'));
+            const { state, other, context } = fixture;
+            other.user = ALICE;
+            arrange(fixture);
+
+            await expect(switchSession(state, context, NORTH)).resolves.toStrictEqual(outcome);
+            await hydrateSession(other, context);
+
+            expect(state).toStrictEqual(expected);
+            expect(other).toStrictEqual(adopted);
+        },
+    );
+
     it('resets the state, then signs the switched session out, when it cannot be persisted', async () => {
         const { state, api, persistence, context } = await signedIn(tokens('a'));
         const failure = new Error('quota');
@@ -3190,6 +3284,7 @@ describe('switchSession', () => {
             expect(state).toStrictEqual(createInitialSessionState());
         },
     );
+
     it('writes the switched session over a later rotation of the presented session persisted meanwhile', async () => {
         const { state, api, persistence, context } = await signedIn(tokens('a'));
         const gate = deferred<undefined>();
