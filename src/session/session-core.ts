@@ -152,7 +152,7 @@ interface SignOut {
     /** The highest revision of the session those tokens are known at. */
     revision: number;
 
-    /** Whether a refresh it overtook attempted the sign-out in its place. */
+    /** Whether a superseded refresh of its session attempted the sign-out in its place. */
     served: boolean;
 }
 
@@ -419,12 +419,11 @@ export async function loginWithCredentials<
  * before it releases the lock, it attempts to sign out a rotation it discards
  * that carries a refresh token, in place of any sign-out of the same session
  * pending in this state. A rotation that could not be persisted, or that was
- * discarded when neither clearing the session nor signing the rotation out
- * succeeded, is invisible to other contexts, so one of them presenting the
- * spent token after the server's grace window can still get the session
- * revoked. Likewise, when a sign-in's session is held by no context and neither
- * clearing the stored session nor signing that session out succeeds, a refresh
- * can present its cookie for the stored session.
+ * discarded and could not be signed out, is invisible to other contexts, so one
+ * of them presenting the spent token after the server's grace window can still
+ * get the session revoked. Likewise, when a sign-in's session is held by no
+ * context and neither clearing the stored session nor signing that session out
+ * succeeds, a refresh can present its cookie for the stored session.
  */
 export async function refreshSession<U extends SessionUser, C, P extends PendingAuthentication = PendingAuthentication>(
     state: SessionState<U>,
@@ -499,8 +498,8 @@ export async function replaceAccessToken<U extends SessionUser, C>(
  * tokens held when it was called, or those of a later version of the same
  * session the clear found stored instead, and leaves the refresh token out when
  * it may be spent: when the clear found anything else stored, or found anything
- * at all while the state held tokens it could not persist. A refresh of the
- * same session in this state that it overtook, whose answer carries a refresh
+ * at all while the state held tokens it could not persist. A superseded refresh
+ * of the same session in this state, whose discarded answer carries a refresh
  * token, attempts the sign-out in its place. Otherwise the server is asked only
  * while the persisted session is still the one this sign-out left, so a sign-in
  * that landed meanwhile, in any context, is never signed out; a skipped or
@@ -895,9 +894,9 @@ async function storeReplacement(
 
 /**
  * Sign a sign-out's session out on the server, under the exchange lock, unless
- * a refresh it overtook attempted that instead, and only while the persisted
- * session is still at the version the sign-out owns. A failed read skips the
- * request; every failure is swallowed.
+ * a superseded refresh of its session attempted that instead, and only while
+ * the persisted session is still at the version the sign-out owns. A failed
+ * read skips the request; every failure is swallowed.
  */
 async function signOutRemotely<U extends SessionUser, C>(
     scope: Scope,
