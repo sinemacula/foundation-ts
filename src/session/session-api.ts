@@ -68,8 +68,8 @@ export interface SessionApi<
      * Invalidate the given session server-side, authenticating with its own
      * tokens rather than whatever session is current when the request is sent.
      *
-     * @param tokens - the tokens of the session being signed out, captured
-     * before it was cleared locally
+     * @param tokens - the tokens of the session being signed out; the refresh
+     * token is null when none is held or when it may have been spent
      */
     logout(tokens: SessionTokens): Promise<void>;
 

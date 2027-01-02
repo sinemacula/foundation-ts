@@ -2,7 +2,10 @@
  * Property tests of the session state machine: two contexts over one real
  * persistence and one authentication server, with every request and storage
  * effect run in a generated order, hydrating when the steps say or on each
- * other's writes.
+ * other's writes, and bearer tokens that never expire or expire at each clock
+ * step. Storage fails only on the first save of some step-up tokens, and the
+ * other writer only clears, so rotations that could not be persisted and store
+ * resets are left to the unit tests.
  *
  * @author      Ben Carey <bdmc@sinemacula.co.uk>
  * @copyright   2026 Sine Macula Limited
@@ -88,10 +91,13 @@ interface Ending {
     readonly operation: 'logout' | 'clear';
 }
 
-/** How a world's contexts learn of each other's writes. */
+/** How a world's contexts learn of each other's writes, and how long bearer tokens live. */
 interface WorldOptions {
     /** Whether each write that lands makes the other contexts hydrate, as a storage event would, and reads answer a turn late. */
     readonly notified?: boolean;
+
+    /** Whether each bearer token expires at the next clock step, so a sign-out is judged by its refresh token. */
+    readonly expiring?: boolean;
 }
 
 /** One context's state and the context its transitions run with. */
@@ -104,6 +110,7 @@ interface Party {
 }
 
 const REFRESH_TOKEN = /^refresh-(s\d+)-(\d+)$/u;
+const CLOCK_STEP_MS = 31_000;
 
 const CREDENTIALS: Readonly<Record<'alice' | 'bob' | 'refused', PasswordCredentials>> = {
     alice: { email: 'alice@example.com', password: 'secret' },
@@ -170,7 +177,7 @@ class World {
         scheduler: fc.Scheduler,
         graceMs: number,
         transport: 'body' | 'cookie',
-        { notified = false }: WorldOptions = {},
+        { notified = false, expiring = false }: WorldOptions = {},
     ) {
         const exchangeLock = new InProcessSessionLock();
         let lineages = 0;
@@ -188,7 +195,7 @@ class World {
             now: () => this.#now,
             graceMs,
             transport,
-            accessTtlMs: Number.MAX_SAFE_INTEGER,
+            accessTtlMs: expiring ? CLOCK_STEP_MS : Number.MAX_SAFE_INTEGER,
         });
         this.parties = {
             a: this.#party('a', exchangeLock, createLineage),
@@ -206,7 +213,7 @@ class World {
         } else if (step.who === 'clock') {
             this.#start(
                 this.#turn('clock').then(() => {
-                    this.#now += 31_000;
+                    this.#now += CLOCK_STEP_MS;
                 }),
             );
         } else {
@@ -600,50 +607,71 @@ function everyWorld(
     );
 }
 
+const BEARERS = [
+    ['never expire', false],
+    ['expire at each clock step', true],
+] as const;
+
 describe('session state machine', () => {
-    it('keeps its invariants under every generated interleaving', async () => {
-        await fc.assert(
-            everyWorld({}, async (world, last) => {
-                await catchUp(world, 1);
-                await world.expectSettled(last);
-            }),
-            { seed: 20_261_117, numRuns: 5000 },
-        );
-    }, 60_000);
-
-    it('keeps its invariants when access-token replacements cannot be persisted', async () => {
-        await fc.assert(
-            everyWorld(
-                {},
-                async (world, last) => {
-                    await catchUp(world, 2);
+    it.each(BEARERS)(
+        'keeps its invariants under every generated interleaving, while bearer tokens %s',
+        async (_label, expiring) => {
+            await fc.assert(
+                everyWorld({ expiring }, async (world, last) => {
+                    await catchUp(world, 1);
                     await world.expectSettled(last);
-                },
-                UNPERSISTED_OPERATIONS,
-            ),
-            { seed: 301, numRuns: 5000 },
-        );
-    }, 60_000);
+                }),
+                { seed: 20_261_117, numRuns: 5000 },
+            );
+        },
+        60_000,
+    );
 
-    it('brings every context to the stored session when each hydrates on the writes of the others', async () => {
-        await fc.assert(
-            everyWorld({ notified: true }, (world, last) => world.expectSettled(last)),
-            { seed: 20_270_108, numRuns: 5000 },
-        );
-    }, 60_000);
+    it.each(BEARERS)(
+        'keeps its invariants when access-token replacements cannot be persisted, while bearer tokens %s',
+        async (_label, expiring) => {
+            await fc.assert(
+                everyWorld(
+                    { expiring },
+                    async (world, last) => {
+                        await catchUp(world, 2);
+                        await world.expectSettled(last);
+                    },
+                    UNPERSISTED_OPERATIONS,
+                ),
+                { seed: 301, numRuns: 5000 },
+            );
+        },
+        60_000,
+    );
 
-    it('brings every context to the stored session when access-token replacements cannot be persisted', async () => {
-        await fc.assert(
-            everyWorld(
-                { notified: true },
-                async (world, last) => {
-                    await world.expectConverged();
-                    await catchUp(world, 2);
-                    await world.expectSettled(last);
-                },
-                UNPERSISTED_OPERATIONS,
-            ),
-            { seed: 116, numRuns: 5000 },
-        );
-    }, 60_000);
+    it.each(BEARERS)(
+        'brings every context to the stored session when each hydrates on the writes of the others, while bearer tokens %s',
+        async (_label, expiring) => {
+            await fc.assert(
+                everyWorld({ notified: true, expiring }, (world, last) => world.expectSettled(last)),
+                { seed: 20_270_108, numRuns: 5000 },
+            );
+        },
+        60_000,
+    );
+
+    it.each(BEARERS)(
+        'brings every context to the stored session when access-token replacements cannot be persisted, while bearer tokens %s',
+        async (_label, expiring) => {
+            await fc.assert(
+                everyWorld(
+                    { notified: true, expiring },
+                    async (world, last) => {
+                        await world.expectConverged();
+                        await catchUp(world, 2);
+                        await world.expectSettled(last);
+                    },
+                    UNPERSISTED_OPERATIONS,
+                ),
+                { seed: 116, numRuns: 5000 },
+            );
+        },
+        60_000,
+    );
 });

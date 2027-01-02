@@ -627,7 +627,8 @@ describe('session and HTTP client wiring', () => {
         await signingOut;
         expect(harness.outcomes).toStrictEqual([{ kind: 'superseded' }]);
         expect(harness.sent('/x')).toStrictEqual([`Bearer ${first}`]);
-        expect(harness.sent('/auth/logout')).toStrictEqual([`Bearer ${first}`]);
+        expect(harness.sent('/auth/logout')).toStrictEqual(['Bearer access-s1-5']);
+        expect(harness.server.session('s1')?.revoked).toBe('signed_out');
     });
 
     it.each([
