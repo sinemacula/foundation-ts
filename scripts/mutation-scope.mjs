@@ -18,6 +18,7 @@ const TEST_SOURCES = [
     ['src/http/fetch-http-client-*.test.ts', 'src/http/fetch-http-client.ts'],
     ['src/http/url-search-params-surface.test.ts', 'src/http/fetch-http-client.ts'],
     ['src/session/session-delayed-visibility.integration.test.ts', 'src/session/record-session-persistence.ts'],
+    ['src/session/session-multi-context.integration.test.ts', 'src/session/session-core.ts'],
 ];
 
 const SOURCE_TEST = /^src\/.+\.test\.ts$/;
