@@ -7,7 +7,7 @@
 
 import { describe, expect, expectTypeOf, it } from 'vitest';
 
-import type { ListResult, RawRecord } from './envelope';
+import type { LengthAwarePaginationMeta, ListResult, RawRecord } from './envelope';
 import { unwrapItem, unwrapList } from './envelope';
 import { QueryError } from './query-error';
 
@@ -29,6 +29,13 @@ interface Widget {
  */
 function wire(entries: ReadonlyArray<readonly [string, unknown]>): Record<string, unknown> {
     return Object.fromEntries(entries);
+}
+
+/**
+ * Build a meta block from `fields` plus a `total_capped` of `capped`.
+ */
+function cappedMeta(fields: Readonly<Record<string, unknown>>, capped: unknown): Record<string, unknown> {
+    return { ...fields, ...wire([['total_capped', capped]]) };
 }
 
 /**
@@ -134,14 +141,31 @@ describe('unwrapList', () => {
     });
 
     describe('pagination meta', () => {
-        it('maps a length-aware meta block', () => {
+        it('maps a length-aware meta block, reading an absent total_capped as false', () => {
             const payload = { data: [], meta: { total: 111, count: 25, continue: true } };
 
             expect(unwrapList(payload, mapWidget).meta).toEqual({
                 mode: 'length-aware',
                 total: 111,
+                totalCapped: false,
                 count: 25,
                 hasMore: true,
+            });
+        });
+
+        it.each([
+            [true, true],
+            [true, false],
+            [false, true],
+        ])('maps total_capped %s with continue %s', (capped, hasMore) => {
+            const meta = cappedMeta({ total: 10000, count: 25, continue: hasMore }, capped);
+
+            expect(unwrapList({ data: [], meta }, mapWidget).meta).toEqual({
+                mode: 'length-aware',
+                total: 10000,
+                totalCapped: capped,
+                count: 25,
+                hasMore,
             });
         });
 
@@ -163,8 +187,36 @@ describe('unwrapList', () => {
             ['count is present but total is not', { count: 4, continue: true }],
             ['total is not a number', { total: '4', count: 4, continue: true }],
             ['count is not a number', { total: 4, count: null, continue: true }],
+            ['total_capped is a string', cappedMeta({ total: 4, count: 4, continue: true }, 'true')],
+            ['total_capped is a number', cappedMeta({ total: 4, count: 4, continue: true }, 1)],
+            ['total_capped is null', cappedMeta({ total: 4, count: 4, continue: true }, null)],
+            ['a cursor block carries total_capped true', cappedMeta({ continue: true }, true)],
+            ['a cursor block carries total_capped false', cappedMeta({ continue: true }, false)],
+            ['a cursor block carries total_capped null', cappedMeta({ continue: true }, null)],
+            ['total and total_capped are present but count is not', cappedMeta({ total: 4, continue: true }, false)],
         ])('is null when %s', (_label, meta) => {
             expect(unwrapList({ data: [], meta }, mapWidget).meta).toBeNull();
+        });
+
+        it('still maps the items and links when meta is malformed', () => {
+            const payload = {
+                data: [
+                    wire([
+                        ['id', 'w1'],
+                        ['name', 'Widget One'],
+                    ]),
+                ],
+                meta: cappedMeta({ total: 4, count: 4, continue: true }, null),
+                links: { next: '/users?cursor=abc' },
+            };
+
+            expect(unwrapList(payload, mapWidget)).toEqual({
+                items: [{ id: 'w1', name: 'Widget One' }],
+                meta: null,
+                links: { self: null, first: null, prev: null, next: '/users?cursor=abc', last: null },
+                nextCursor: 'abc',
+                prevCursor: null,
+            });
         });
     });
 
@@ -263,5 +315,9 @@ describe('mapper inference', () => {
     it('types the unwrapped values from the mapper', () => {
         expectTypeOf(() => unwrapItem({}, mapWidget)).returns.toEqualTypeOf<Widget>();
         expectTypeOf(() => unwrapList({}, mapWidget)).returns.toEqualTypeOf<ListResult<Widget>>();
+    });
+
+    it('types totalCapped as a required boolean', () => {
+        expectTypeOf<LengthAwarePaginationMeta['totalCapped']>().toEqualTypeOf<boolean>();
     });
 });
