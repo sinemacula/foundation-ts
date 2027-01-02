@@ -130,6 +130,9 @@ interface Ledger {
 
     /** The in-flight user fetch and the session it serves, or null. */
     rehydration: Rehydration | null;
+
+    /** The sign-outs whose server request has not yet settled. */
+    readonly signOuts: Set<SignOut>;
 }
 
 /**
@@ -148,6 +151,9 @@ interface SignOut {
 
     /** The highest revision of the session those tokens are known at. */
     revision: number;
+
+    /** Whether a refresh it overtook attempted the sign-out in its place. */
+    served: boolean;
 }
 
 /**
@@ -409,9 +415,12 @@ export async function loginWithCredentials<
  * state makes no request. A refresh superseded after it asked the server holds
  * the exchange lock until the persistence operations the state has queued
  * settle, so no other exchange reads the store before the sign-out or clear
- * that superseded it has been persisted or has failed. A rotation that could
- * not be persisted, or that was discarded for a sign-out or clear whose write
- * then failed, is invisible to other contexts, so one of them presenting the
+ * that superseded it has been persisted or has failed. Once they settle, and
+ * before it releases the lock, it attempts to sign out a rotation it discards
+ * that carries a refresh token, in place of any sign-out of the same session
+ * pending in this state. A rotation that could not be persisted, or that was
+ * discarded when neither clearing the session nor signing the rotation out
+ * succeeded, is invisible to other contexts, so one of them presenting the
  * spent token after the server's grace window can still get the session
  * revoked. Likewise, when a sign-in's session is held by no context and neither
  * clearing the stored session nor signing that session out succeeds, a refresh
@@ -490,10 +499,12 @@ export async function replaceAccessToken<U extends SessionUser, C>(
  * tokens held when it was called, or those of a later version of the same
  * session the clear found stored instead, and leaves the refresh token out when
  * it may be spent: when the clear found anything else stored, or found anything
- * at all while the state held tokens it could not persist. The server is asked
- * only while the persisted session is still the one this sign-out left, so a
- * sign-in that landed meanwhile, in any context, is never signed out; a skipped
- * or failed request leaves the server session to expire. The request holds the
+ * at all while the state held tokens it could not persist. A refresh of the
+ * same session in this state that it overtook, whose answer carries a refresh
+ * token, attempts the sign-out in its place. Otherwise the server is asked only
+ * while the persisted session is still the one this sign-out left, so a sign-in
+ * that landed meanwhile, in any context, is never signed out; a skipped or
+ * failed request leaves the server session to expire. The request holds the
  * exchange lock until it settles. Resolves once the server attempt has settled
  * or been skipped, which does not confirm revocation; a persistence failure is
  * then rethrown.
@@ -515,22 +526,29 @@ export async function logoutSession<U extends SessionUser, C>(
         return;
     }
 
-    const [cleared] = await Promise.allSettled([reset(scope, signOut)]);
-    const owned = cleared.status === 'fulfilled' ? cleared.value : captured;
+    ledger.signOuts.add(signOut);
 
-    if (owned !== null) {
-        await signOutRemotely(scope, context, signOut, owned);
-    }
+    try {
+        const [cleared] = await Promise.allSettled([reset(scope, signOut)]);
+        const owned = cleared.status === 'fulfilled' ? cleared.value : captured;
 
-    if (cleared.status === 'rejected') {
-        throw cleared.reason;
+        if (owned !== null) {
+            await signOutRemotely(scope, context, signOut, owned);
+        }
+
+        if (cleared.status === 'rejected') {
+            throw cleared.reason;
+        }
+    } finally {
+        ledger.signOuts.delete(signOut);
     }
 }
 
 /**
  * Clear all session state, then remove whatever session is persisted. State is
  * cleared before the returned promise settles; a persistence failure
- * propagates.
+ * propagates. A refresh it overtakes attempts to sign out the rotation it then
+ * discards, when that carries a refresh token.
  */
 export async function clearSession<U extends SessionUser, C>(
     state: SessionState<U>,
@@ -722,7 +740,7 @@ async function exchangeRefresh<U extends SessionUser, C, P extends PendingAuthen
     const result = await requestRefresh(api, state.refreshToken);
     const outcome = await settleAnswer(scope, refresh, presented, result);
 
-    return outcome.kind === 'superseded' ? overtaken(ledger) : outcome;
+    return outcome.kind === 'superseded' ? overtaken(ledger, api, refresh.lineage, result) : outcome;
 }
 
 /**
@@ -759,10 +777,47 @@ async function settleAnswer<P extends PendingAuthentication>(
 /**
  * Report a refresh superseded once the server may have spent the stored pair,
  * after the persistence operations the state has queued settle, so no other
- * exchange reads the store before the clear that superseded it has settled.
+ * exchange reads the store before the clear that superseded it has settled, and
+ * then after attempting to sign out a rotation it discards that carries a
+ * refresh token.
  */
-function overtaken(ledger: Ledger): Promise<typeof SUPERSEDED> {
-    return ledger.operations.run(() => Promise.resolve(SUPERSEDED));
+async function overtaken(
+    ledger: Ledger,
+    api: Pick<SessionApi, 'logout'>,
+    lineage: string,
+    result: RefreshResult,
+): Promise<typeof SUPERSEDED> {
+    await ledger.operations.run(() => Promise.resolve());
+
+    if (result.kind === 'refreshed' && result.tokens.refreshToken !== null) {
+        await relinquish(ledger, api, lineage, result.tokens);
+    }
+
+    return SUPERSEDED;
+}
+
+/**
+ * Attempt to sign out on the server a rotation a superseded refresh discards,
+ * in place of the sign-outs of the same session pending in the state. A failure
+ * is swallowed.
+ */
+async function relinquish(
+    ledger: Ledger,
+    api: Pick<SessionApi, 'logout'>,
+    lineage: string,
+    tokens: SessionTokens,
+): Promise<void> {
+    for (const signOut of ledger.signOuts) {
+        if (signOut.lineage === lineage) {
+            signOut.served = true;
+        }
+    }
+
+    try {
+        await api.logout(tokens);
+    } catch {
+        // The server session is left to expire.
+    }
 }
 
 /**
@@ -839,9 +894,10 @@ async function storeReplacement(
 }
 
 /**
- * Sign a sign-out's session out on the server, under the exchange lock, while
- * the persisted session is still at the version the sign-out owns. A failed
- * read skips the request; every failure is swallowed.
+ * Sign a sign-out's session out on the server, under the exchange lock, unless
+ * a refresh it overtook attempted that instead, and only while the persisted
+ * session is still at the version the sign-out owns. A failed read skips the
+ * request; every failure is swallowed.
  */
 async function signOutRemotely<U extends SessionUser, C>(
     scope: Scope,
@@ -853,6 +909,10 @@ async function signOutRemotely<U extends SessionUser, C>(
 
     try {
         await exchangeLockOf(context, ledger).run(async () => {
+            if (signOut.served) {
+                return;
+            }
+
             const snapshot = await ledger.operations.run(() => persistence.load());
 
             if (isSameVersion(versionOf(snapshot), owned)) {
@@ -1205,6 +1265,7 @@ function pendingSignOut(state: SessionState<SessionUser>, ledger: Ledger): SignO
               unsaved: ledger.unsaved !== null,
               tokens,
               revision: ledger.version.revision,
+              served: false,
           };
 }
 
@@ -1282,6 +1343,7 @@ function ledgerOf(state: object): Ledger {
         operations: new InProcessSessionLock(),
         exchange: new InProcessSessionLock(),
         rehydration: null,
+        signOuts: new Set(),
     };
 
     ledgers.set(state, ledger);

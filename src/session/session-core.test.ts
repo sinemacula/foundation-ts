@@ -2441,10 +2441,32 @@ describe('refreshSession', () => {
     );
 
     it.each([
-        ['a rotation', { kind: 'refreshed', tokens: tokens('b') }],
         ['a transient failure', { kind: 'retryable', error: null }],
         ['a rejection for a missing cookie', MISSING_COOKIE],
-    ] as const)('is superseded by a sign-out during the request, whatever it answers: %s', async (_label, result) => {
+    ] as const)(
+        'is superseded by a sign-out during the request, which presents its own tokens, on %s',
+        async (_label, result) => {
+            const { state, api, persistence, context } = await signedIn(tokens('a'));
+            const response = deferred<RefreshResult>();
+            api.refreshes.push(response.promise);
+
+            const refresh = refreshSession(state, context);
+
+            await flush();
+            const logout = logoutSession(state, context);
+
+            response.resolve(result);
+            await logout;
+
+            await expect(refresh).resolves.toStrictEqual({ kind: 'superseded' });
+            expect(state).toStrictEqual(createInitialSessionState());
+            expect(persistence.operations).toStrictEqual(['load', 'clear@1', 'load']);
+            expect(persistence.snapshot).toStrictEqual({ revision: 2, session: null });
+            expect(api.logoutCalls).toStrictEqual([tokens('a')]);
+        },
+    );
+
+    it('signs out the rotation a sign-out during the request discards, in place of the sign-out', async () => {
         const { state, api, persistence, context } = await signedIn(tokens('a'));
         const response = deferred<RefreshResult>();
         api.refreshes.push(response.promise);
@@ -2454,14 +2476,150 @@ describe('refreshSession', () => {
         await flush();
         const logout = logoutSession(state, context);
 
-        response.resolve(result);
+        response.resolve({ kind: 'refreshed', tokens: tokens('b') });
         await logout;
 
         await expect(refresh).resolves.toStrictEqual({ kind: 'superseded' });
         expect(state).toStrictEqual(createInitialSessionState());
-        expect(persistence.operations).toStrictEqual(['load', 'clear@1', 'load']);
+        expect(persistence.operations).toStrictEqual(['load', 'clear@1']);
         expect(persistence.snapshot).toStrictEqual({ revision: 2, session: null });
-        expect(api.logoutCalls).toStrictEqual([tokens('a')]);
+        expect(api.logoutCalls).toStrictEqual([tokens('b')]);
+    });
+
+    it('leaves a rotation whose refresh token travels in a cookie to the sign-out that discards it', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a', { refreshToken: null }));
+        const response = deferred<RefreshResult>();
+        api.refreshes.push(response.promise);
+
+        const refresh = refreshSession(state, context);
+
+        await flush();
+        const logout = logoutSession(state, context);
+
+        response.resolve({ kind: 'refreshed', tokens: tokens('b', { refreshToken: null }) });
+        await logout;
+
+        await expect(refresh).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(persistence.operations).toStrictEqual(['load', 'clear@1', 'load']);
+        expect(api.logoutCalls).toStrictEqual([tokens('a', { refreshToken: null })]);
+    });
+
+    it('still settles superseded when signing out the rotation it discards fails, the sign-out sending nothing', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const response = deferred<RefreshResult>();
+        api.refreshes.push(response.promise);
+        api.logouts.push(new NetworkError('offline'));
+
+        const refresh = refreshSession(state, context);
+
+        await flush();
+        const logout = logoutSession(state, context);
+
+        response.resolve({ kind: 'refreshed', tokens: tokens('b') });
+        await logout;
+
+        await expect(refresh).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(persistence.operations).toStrictEqual(['load', 'clear@1']);
+        expect(api.logoutCalls).toStrictEqual([tokens('b')]);
+    });
+
+    it.each([
+        ['succeeds', []],
+        ['fails', [new NetworkError('offline')]],
+    ])(
+        'signs out the rotation it discards once another context signs out during the request, which still presents its own tokens, when that %s',
+        async (_label, failures) => {
+            const { state, other, api, persistence, context } = await twoSignedIn(tokens('a'));
+            const response = deferred<RefreshResult>();
+            api.refreshes.push(response.promise);
+            api.logouts.push(...failures);
+
+            const refresh = refreshSession(other, context);
+
+            await flush();
+            const logout = logoutSession(state, context);
+
+            await flush();
+            response.resolve({ kind: 'refreshed', tokens: tokens('b') });
+            await logout;
+
+            await expect(refresh).resolves.toStrictEqual({ kind: 'superseded' });
+            expect(api.logoutCalls).toStrictEqual([tokens('b'), tokens('a')]);
+            expect(other).toStrictEqual(createInitialSessionState());
+            expect(persistence.snapshot).toStrictEqual({ revision: 2, session: null });
+        },
+    );
+
+    it('signs out both the rotation it discards and the session a store reset put in its place before a sign-out', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const response = deferred<RefreshResult>();
+        api.refreshes.push(response.promise);
+
+        const refresh = refreshSession(state, context);
+
+        await flush();
+        persistence.snapshot = { revision: 1, session: persisted('b', OTHER) };
+        await hydrateSession(state, context);
+        const logout = logoutSession(state, context);
+
+        response.resolve({ kind: 'refreshed', tokens: tokens('c') });
+        await logout;
+
+        await expect(refresh).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(api.logoutCalls).toStrictEqual([tokens('c'), tokens('b')]);
+    });
+
+    it('still serves a sign-out of its session once the state adopted and signed out another session', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const response = deferred<RefreshResult>();
+        api.refreshes.push(response.promise);
+
+        const refresh = refreshSession(state, context);
+
+        await flush();
+        const first = logoutSession(state, context);
+
+        await flush();
+        persistence.snapshot = { revision: 2, session: persisted('b', OTHER) };
+        await hydrateSession(state, context);
+        const second = logoutSession(state, context);
+
+        await flush();
+        persistence.snapshot = { revision: 2, session: null };
+        response.resolve({ kind: 'refreshed', tokens: tokens('c') });
+        await Promise.all([first, second]);
+
+        await expect(refresh).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(api.logoutCalls).toStrictEqual([tokens('c')]);
+    });
+
+    it('serves a sign-out of its session that starts once it was superseded, even when its clear later learns newer tokens', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const response = deferred<RefreshResult>();
+        const gate = deferred<undefined>();
+        api.refreshes.push(response.promise);
+
+        const refresh = refreshSession(state, context);
+
+        await flush();
+        await clearSession(state, context);
+        persistence.snapshot = { revision: 3, session: persisted('b') };
+        await hydrateSession(state, context);
+        persistence.loadGate = gate.promise;
+        const hydrate = hydrateSession(state, context);
+
+        await flush();
+        response.resolve({ kind: 'refreshed', tokens: tokens('c') });
+        await flush();
+        const logout = logoutSession(state, context);
+
+        persistence.write(tokens('d'), HELD);
+        gate.resolve(undefined);
+        await Promise.all([hydrate, logout]);
+
+        await expect(refresh).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(api.logoutCalls).toStrictEqual([tokens('c')]);
+        expect(persistence.snapshot).toStrictEqual({ revision: 5, session: null });
     });
 
     it('is superseded by a sign-out while the new pair persists', async () => {
@@ -2480,8 +2638,9 @@ describe('refreshSession', () => {
 
         await expect(refresh).resolves.toStrictEqual({ kind: 'superseded' });
         expect(state).toStrictEqual(createInitialSessionState());
-        expect(persistence.operations).toStrictEqual(['load', 'save@1:access-b', 'clear@2', 'load']);
+        expect(persistence.operations).toStrictEqual(['load', 'save@1:access-b', 'clear@2']);
         expect(persistence.snapshot).toStrictEqual({ revision: 3, session: null });
+        expect(api.logoutCalls).toStrictEqual([tokens('b')]);
     });
 
     it('is superseded by a sign-out while a failed persist settles', async () => {
@@ -2501,6 +2660,7 @@ describe('refreshSession', () => {
 
         await expect(refresh).resolves.toStrictEqual({ kind: 'superseded' });
         expect(state).toStrictEqual(createInitialSessionState());
+        expect(api.logoutCalls).toStrictEqual([tokens('b')]);
 
         await hydrateSession(state, context);
 
@@ -2553,11 +2713,11 @@ describe('refreshSession', () => {
     });
 
     it.each([
-        ['a clear', clearSession, []],
-        ['a sign-out', logoutSession, [tokens('a')]],
+        ['a clear', clearSession],
+        ['a sign-out', logoutSession],
     ])(
         'keeps another context from presenting the spent token until %s that overtook its request lands',
-        async (_label, end, logouts) => {
+        async (_label, end) => {
             const { state, other, api, persistence, context } = await twoSignedIn(tokens('a'));
             const response = deferred<RefreshResult>();
             const gate = deferred<undefined>();
@@ -2581,7 +2741,7 @@ describe('refreshSession', () => {
             await expect(refresh).resolves.toStrictEqual({ kind: 'superseded' });
             await expect(next).resolves.toStrictEqual({ kind: 'superseded' });
             expect(api.refreshCalls).toStrictEqual(['refresh-a']);
-            expect(api.logoutCalls).toStrictEqual(logouts);
+            expect(api.logoutCalls).toStrictEqual([tokens('b')]);
             expect(other).toStrictEqual(createInitialSessionState());
             expect(persistence.snapshot).toStrictEqual({ revision: 2, session: null });
         },
@@ -2754,6 +2914,43 @@ describe('refreshSession', () => {
         await expect(clear).resolves.toBe(failure);
         expect(state).toStrictEqual(createInitialSessionState());
         expect(persistence.snapshot).toStrictEqual({ revision: 1, session: persisted('a') });
+        expect(api.logoutCalls).toStrictEqual([tokens('b')]);
+    });
+
+    it('signs out the rotation a clear overtook once the clear settles, holding the exchange lock but not the store until the attempt does', async () => {
+        const { state, other, api, persistence, context } = await twoSignedIn(tokens('a'));
+        const response = deferred<RefreshResult>();
+        const gate = deferred<undefined>();
+        const attempt = deferred<undefined>();
+        api.refreshes.push(response.promise);
+        api.logouts.push(attempt.promise);
+
+        const refresh = refreshSession(state, context);
+
+        await flush();
+        persistence.clearGate = gate.promise;
+        const clear = clearSession(state, context);
+        const next = refreshSession(other, context);
+
+        response.resolve({ kind: 'refreshed', tokens: tokens('b') });
+        await flush();
+
+        expect(api.logoutCalls).toStrictEqual([]);
+
+        gate.resolve(undefined);
+        await clear;
+        await flush();
+
+        expect(api.logoutCalls).toStrictEqual([tokens('b')]);
+        await expect(settles(hydrateSession(state, context))).resolves.toBe(true);
+        await expect(settles(refresh)).resolves.toBe(false);
+        await expect(settles(next)).resolves.toBe(false);
+
+        attempt.resolve(undefined);
+
+        await expect(refresh).resolves.toStrictEqual({ kind: 'superseded' });
+        await expect(next).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(api.refreshCalls).toStrictEqual(['refresh-a']);
     });
 
     it('runs every exchange under the context exchange lock', async () => {
@@ -3350,6 +3547,26 @@ describe('logoutSession', () => {
             expect(api.logoutCalls).toStrictEqual([presented]);
         },
     );
+
+    it('rejects with the clear failure, sending nothing, once a refresh it overtook signed the rotation out', async () => {
+        const { state, api, persistence, context } = await signedIn(tokens('a'));
+        const response = deferred<RefreshResult>();
+        const failure = new Error('unavailable');
+        api.refreshes.push(response.promise);
+
+        const refresh = refreshSession(state, context);
+
+        await flush();
+        persistence.clearFailure = failure;
+        const logout = logoutSession(state, context);
+
+        response.resolve({ kind: 'refreshed', tokens: tokens('b') });
+
+        await expect(logout).rejects.toBe(failure);
+        await expect(refresh).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(api.logoutCalls).toStrictEqual([tokens('b')]);
+        expect(persistence.snapshot).toStrictEqual({ revision: 1, session: persisted('a') });
+    });
 
     it('skips the request once another context has written since the clear', async () => {
         const { state, api, persistence, context } = await signedIn(tokens('a'));
