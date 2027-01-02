@@ -33,6 +33,7 @@ import {
 } from './http-error';
 import { toResponseError } from './response-error';
 import { toResponseHeaders } from './response-headers';
+import { parseRetryAfter } from './retry-after';
 
 /**
  * A delay strategy spacing retry attempts, such as an
@@ -49,10 +50,11 @@ export interface RetryBackoff {
 }
 
 /**
- * Opt-in transient-retry policy, applied only to GET requests. A
- * {@link NetworkError} (including a {@link TimeoutError}) or a 502, 503 or 504
- * response is retried; a {@link CancelledError} never is, and nor is a
- * {@link MaintenanceError}, since a maintenance window outlasts any backoff.
+ * Opt-in retry policy, applied only to GET requests. A {@link NetworkError}
+ * (including a {@link TimeoutError}) or a 429, 502, 503 or 504 response is
+ * retried. A Retry-After that parses is waited in place of the backoff, and one
+ * longer than `maxRetryAfter` fails at once; a 429 without one is not retried.
+ * A {@link CancelledError} or {@link MaintenanceError} never is.
  */
 export interface FetchHttpClientRetryOptions {
     /** Number of retries attempted after the first try. Defaults to 2. */
@@ -60,6 +62,12 @@ export interface FetchHttpClientRetryOptions {
 
     /** Delay strategy between attempts. Defaults to `new ExponentialBackoff({ jitter: 'equal' })`. */
     readonly backoff?: RetryBackoff;
+
+    /** Longest Retry-After honoured per wait, in milliseconds from 0 to 2147483647; a longer one fails at once. Defaults to 30000. */
+    readonly maxRetryAfter?: number;
+
+    /** The clock, in epoch milliseconds within years 0000 to 9999, an HTTP-date Retry-After is measured against. Defaults to `Date.now`. */
+    readonly now?: () => number;
 }
 
 /** Construction options for {@link FetchHttpClient}. */
@@ -88,21 +96,44 @@ export interface FetchHttpClientOptions {
     /** Told of every attempt's transport outcome, retries included; see {@link TransportObserver}. */
     readonly onTransport?: TransportObserver;
 
-    /** Opt-in retry policy for transient failures; omit for a single attempt on every request. */
+    /** Opt-in retry policy for transient GET failures; omit for none. */
     readonly retry?: FetchHttpClientRetryOptions;
 }
 
 /** How a successful response body is read: parsed JSON/text, or a raw Blob. */
 type BodyParseMode = 'json' | 'blob';
 
-/** HTTP statuses treated as transient, and therefore retryable, failures. */
+/** HTTP statuses retried on the backoff when no Retry-After sets the wait. */
 const TRANSIENT_STATUSES: ReadonlySet<number> = new Set([502, 503, 504]);
+
+/** HTTP statuses retried after the wait a Retry-After that parses asks for. */
+const RETRY_AFTER_STATUSES: ReadonlySet<number> = new Set([429, 502, 503, 504]);
+
+/** The longest Retry-After honoured per wait by default, in milliseconds. */
+const DEFAULT_MAX_RETRY_AFTER = 30_000;
 
 /** The default `accept` header per parse mode; downloads still prefer JSON errors. */
 const DEFAULT_ACCEPT: Readonly<Record<BodyParseMode, string>> = {
     json: 'application/json',
     blob: 'application/json, */*;q=0.8',
 };
+
+/**
+ * A retry policy with its defaults applied.
+ */
+interface RetryPolicy {
+    /** The number of retries after the first try. */
+    readonly attempts: number;
+
+    /** The delay strategy for a retry no Retry-After times. */
+    readonly backoff: RetryBackoff;
+
+    /** The longest Retry-After honoured per wait, in milliseconds. */
+    readonly maxRetryAfter: number;
+
+    /** The clock an HTTP-date Retry-After is measured against, or undefined for the system clock. */
+    readonly now: (() => number) | undefined;
+}
 
 /**
  * A request as described by the public method, before interceptors resolve it.
@@ -171,16 +202,14 @@ export class FetchHttpClient implements HttpClient {
     /** The transport observer; a no-op when unset. */
     readonly #onTransport: TransportObserver;
 
-    /** The number of transient retries after the first try. */
-    readonly #retryAttempts: number;
-
-    /** The backoff strategy spacing retry attempts. */
-    readonly #retryBackoff: RetryBackoff;
+    /** The retry policy, allowing no retries when none was given. */
+    readonly #retry: RetryPolicy;
 
     /**
      * Construct a new HTTP client.
      *
-     * @throws {RangeError} when the timeout exceeds the timer maximum or is NaN
+     * @throws {RangeError} when the timeout exceeds the timer maximum or is NaN,
+     * or `retry.maxRetryAfter` is not a number from 0 to the timer maximum
      */
     constructor(options: FetchHttpClientOptions) {
         const timeout = options.timeout ?? 0;
@@ -199,8 +228,7 @@ export class FetchHttpClient implements HttpClient {
         this.#onUnauthorized = options.onUnauthorized ?? null;
         this.#onResponseError = options.onResponseError ?? null;
         this.#onTransport = options.onTransport ?? (() => undefined);
-        this.#retryAttempts = options.retry?.attempts ?? (options.retry === undefined ? 0 : 2);
-        this.#retryBackoff = options.retry?.backoff ?? new ExponentialBackoff({ jitter: 'equal' });
+        this.#retry = resolveRetryPolicy(options.retry);
     }
 
     /**
@@ -285,7 +313,7 @@ export class FetchHttpClient implements HttpClient {
     }
 
     /**
-     * Run a request, retrying transient failures on idempotent requests until
+     * Run a request, retrying eligible failures on idempotent requests until
      * the retry budget runs out, and report only the final failure. The
      * unauthorized handler runs at most once across all attempts.
      *
@@ -297,8 +325,10 @@ export class FetchHttpClient implements HttpClient {
         try {
             return await this.#dispatchOnce<T>(sendRequest, context);
         } catch (error) {
-            if (sendRequest.idempotent && attempt < this.#retryAttempts && isTransientError(error)) {
-                await this.#awaitBackoff(attempt, sendRequest, context.request);
+            const delay = sendRequest.idempotent ? retryDelay(this.#retry, error, attempt) : null;
+
+            if (delay !== null) {
+                await this.#awaitRetry(delay, sendRequest, context.request);
 
                 const shouldRetryUnauthorized = sendRequest.shouldRetryUnauthorized && !context.unauthorizedHandled;
 
@@ -314,16 +344,15 @@ export class FetchHttpClient implements HttpClient {
     }
 
     /**
-     * Await the retry-backoff delay for a given attempt index, cutting it short
-     * with a {@link CancelledError} when the caller's signal aborts.
+     * Wait out the delay before a retry, cutting it short with a
+     * {@link CancelledError} when the caller's signal aborts.
      *
-     * @param attempt - zero-based attempt counter
+     * @param delay - the wait in milliseconds, at most the timer maximum
      * @param request - the failed attempt's resolved request, or null when an
      * interceptor failed before one existed
      */
-    async #awaitBackoff(attempt: number, sendRequest: SendRequest, request: HttpRequest | null): Promise<void> {
+    async #awaitRetry(delay: number, sendRequest: SendRequest, request: HttpRequest | null): Promise<void> {
         const { method, path, options } = sendRequest;
-        const delay = clampTimerDelay(this.#retryBackoff.delayFor(attempt));
         const target = describeRequest(request ?? { method, url: buildUrl(this.#baseUrl, path, options?.query) });
 
         await new Promise<void>((resolve, reject) => {
@@ -728,14 +757,58 @@ function trimTrailingSlashes(value: string): string {
 }
 
 /**
- * Determine whether a failed attempt is eligible for a transient retry.
+ * Apply the retry defaults, a missing policy allowing no retries.
+ *
+ * @throws {RangeError} when `maxRetryAfter` is not a number from 0 to the timer
+ * maximum
  */
-function isTransientError(error: unknown): boolean {
-    if (error instanceof NetworkError) {
-        return true;
+function resolveRetryPolicy(options: FetchHttpClientRetryOptions | undefined): RetryPolicy {
+    const maxRetryAfter = options?.maxRetryAfter ?? DEFAULT_MAX_RETRY_AFTER;
+
+    if (!(maxRetryAfter >= 0 && maxRetryAfter <= MAX_TIMER_DELAY)) {
+        throw new RangeError(
+            `The retry maxRetryAfter must be a number from 0 to ${String(MAX_TIMER_DELAY)} ms, got ${String(maxRetryAfter)}.`,
+        );
     }
 
-    return error instanceof HttpError && !(error instanceof MaintenanceError) && TRANSIENT_STATUSES.has(error.status);
+    return {
+        attempts: options?.attempts ?? (options === undefined ? 0 : 2),
+        backoff: options?.backoff ?? new ExponentialBackoff({ jitter: 'equal' }),
+        maxRetryAfter,
+        now: options?.now,
+    };
+}
+
+/**
+ * Compute the wait before retrying a failed attempt while the budget lasts. A
+ * Retry-After that parses on a 429, 502, 503 or 504 is waited exactly, unless
+ * it exceeds the bound; otherwise a transport failure or a 502, 503 or 504
+ * waits the backoff.
+ *
+ * @param attempt - zero-based index of the failed attempt
+ * @returns the wait in milliseconds, or null when the failure is final
+ */
+function retryDelay(policy: RetryPolicy, error: unknown, attempt: number): number | null {
+    if (!(attempt < policy.attempts)) {
+        return null;
+    }
+
+    if (error instanceof NetworkError) {
+        return clampTimerDelay(policy.backoff.delayFor(attempt));
+    }
+
+    if (!(error instanceof HttpError) || error instanceof MaintenanceError || !RETRY_AFTER_STATUSES.has(error.status)) {
+        return null;
+    }
+
+    const value = error.headers['retry-after'];
+    const requested = value === undefined ? null : parseRetryAfter(value, policy.now?.());
+
+    if (requested !== null) {
+        return requested <= policy.maxRetryAfter ? requested : null;
+    }
+
+    return TRANSIENT_STATUSES.has(error.status) ? clampTimerDelay(policy.backoff.delayFor(attempt)) : null;
 }
 
 /**

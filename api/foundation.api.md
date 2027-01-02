@@ -519,6 +519,8 @@ export interface RetryBackoff {
 export interface FetchHttpClientRetryOptions {
     readonly attempts?: number;
     readonly backoff?: RetryBackoff;
+    readonly maxRetryAfter?: number;
+    readonly now?: () => number;
 }
 export interface FetchHttpClientOptions {
     readonly baseUrl: string;
