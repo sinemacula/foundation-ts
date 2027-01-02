@@ -41,8 +41,11 @@ export interface LengthAwarePaginationMeta {
     /** Discriminates the pagination mode. */
     readonly mode: 'length-aware';
 
-    /** The total number of items across all pages. */
+    /** The total number of items across all pages; a lower bound when `totalCapped` is true. */
     readonly total: number;
+
+    /** Whether more items match than `total` counts; false when the response omits it. */
+    readonly totalCapped: boolean;
 
     /** The number of items on this page. */
     readonly count: number;
@@ -184,8 +187,9 @@ function isStringList(value: unknown): boolean {
 /**
  * Map a raw `meta` block onto {@link PaginationMeta}.
  *
- * A block with numeric `total` and `count` is length-aware; one carrying
- * neither is a cursor list.
+ * A block with numeric `total` and `count` and an absent or boolean
+ * `total_capped` is length-aware, an absent one reading as false; one carrying
+ * none of the three is a cursor list.
  *
  * @returns the mapped pagination metadata, or null when the block is absent,
  * non-record, or malformed
@@ -196,13 +200,14 @@ function mapPaginationMeta(raw: unknown): PaginationMeta | null {
     }
 
     const { total, count } = raw;
+    const capped = raw['total_capped'];
     const hasMore = raw['continue'];
 
-    if (typeof total === 'number' && typeof count === 'number') {
-        return { mode: 'length-aware', total, count, hasMore };
+    if (typeof total === 'number' && typeof count === 'number' && isOptional(capped, v => typeof v === 'boolean')) {
+        return { mode: 'length-aware', total, totalCapped: capped === true, count, hasMore };
     }
 
-    if (total === undefined && count === undefined) {
+    if (total === undefined && count === undefined && capped === undefined) {
         return { mode: 'cursor', hasMore };
     }
 
