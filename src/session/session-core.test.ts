@@ -1511,11 +1511,12 @@ describe('loginWithCredentials', () => {
 
     it('still hands the details over when the user cannot be loaded', async () => {
         const { state, api, persistence, context } = fixture();
+        const failure = new NetworkError('offline');
         const received: unknown[] = [];
         api.logins.push(completed('a'));
-        api.users.push(new NetworkError('offline'));
+        api.users.push(failure);
 
-        await expect(loginWithCredentials(state, context, CREDENTIALS, recording(received))).rejects.toThrow('offline');
+        await expect(loginWithCredentials(state, context, CREDENTIALS, recording(received))).rejects.toBe(failure);
 
         expect(received).toStrictEqual([RECOVERY]);
         expect(state).toStrictEqual(createInitialSessionState());
@@ -1615,27 +1616,33 @@ describe('loginWithCredentials', () => {
         },
     );
 
-    it('fails an overtaken sign-in with what onDetails throws', async () => {
-        const { state, api, persistence, context } = await signedIn(tokens('old'));
-        const response = deferred<LoginResult>();
-        const failure = new Error('not shown');
-        api.logins.push(response.promise, { kind: 'authenticated', tokens: tokens('b') });
-        api.users.push(BOB);
+    it.each([
+        ['body', {}, ['refresh-old', 'refresh-old'], ['save@1:access-b']],
+        ['cookie', { refreshToken: null }, [null, null], ['clear@1', 'save@2:access-b']],
+    ])(
+        'fails an overtaken sign-in with what onDetails throws, in %s transport',
+        async (_label, overrides, presented, operations) => {
+            const { state, api, persistence, context } = await signedIn(tokens('old', overrides));
+            const response = deferred<LoginResult>();
+            const failure = new Error('not shown');
+            api.logins.push(response.promise, { kind: 'authenticated', tokens: tokens('b') });
+            api.users.push(BOB);
 
-        const first = loginWithCredentials(state, context, CREDENTIALS, throwing(failure));
+            const first = loginWithCredentials(state, context, CREDENTIALS, throwing(failure));
 
-        await flush();
-        const second = loginWithCredentials(state, context, CREDENTIALS);
+            await flush();
+            const second = loginWithCredentials(state, context, CREDENTIALS);
 
-        response.resolve(completed('a'));
+            response.resolve(completed('a', overrides));
 
-        await expect(first).rejects.toBe(failure);
-        await expect(second).resolves.toStrictEqual({ kind: 'authenticated' });
-        expect(api.logoutCalls).toStrictEqual([tokens('a')]);
-        expect(api.loginCalls.map(call => call.refreshToken)).toStrictEqual(['refresh-old', 'refresh-old']);
-        expect(persistence.operations).toStrictEqual(['save@1:access-b']);
-        expect(state).toStrictEqual({ ...tokens('b'), user: BOB });
-    });
+            await expect(first).rejects.toBe(failure);
+            await expect(second).resolves.toStrictEqual({ kind: 'authenticated' });
+            expect(api.logoutCalls).toStrictEqual([tokens('a', overrides)]);
+            expect(api.loginCalls.map(call => call.refreshToken)).toStrictEqual(presented);
+            expect(persistence.operations).toStrictEqual(operations);
+            expect(state).toStrictEqual({ ...tokens('b'), user: BOB });
+        },
+    );
 
     it.each([
         ['rejects', (): Promise<void> => Promise.reject(new Error('offline'))],
@@ -1713,11 +1720,11 @@ describe('loginWithCredentials', () => {
                 },
             });
 
-            const settled: unknown = await login.catch((caught: unknown) => caught);
+            const settled: unknown = await login.catch((caught: unknown) => ({ rethrown: caught === failure }));
 
             await started;
 
-            expect(settled).toStrictEqual(throws ? failure : { kind: 'superseded' });
+            expect(settled).toStrictEqual(throws ? { rethrown: true } : { kind: 'superseded' });
             expect(api.logoutCalls).toStrictEqual(logouts);
             expect(persistence.operations).not.toContain('save@1:access-a');
             expect(state).toStrictEqual(after);
