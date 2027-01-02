@@ -551,7 +551,7 @@ describe('ResourceClient', () => {
 
     describe('ids', () => {
         it.each(
-            ['', '/', '//', '.', '..', 'a/../b', 'w1/', 'a//b'].flatMap(id =>
+            ['', '/', '//', '.', '..', 'a/../b', 'w1/', 'a//b', '\uD800', 'w\uDC00'].flatMap(id =>
                 idCalls(id).map(([method, call]) => [method, id, call] as const),
             ),
         )('%s rejects the id %j without a request', async (_method, id, call) => {
