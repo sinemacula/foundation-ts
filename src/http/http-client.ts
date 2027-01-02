@@ -40,6 +40,24 @@ export interface HttpRequestOptions {
     readonly notifyOnError?: boolean;
 }
 
+/** Per-request options and body for {@link HttpClient.send}. */
+export interface HttpSendOptions extends HttpRequestOptions {
+    /** The request body; a FormData or Blob instance is sent unchanged, any other value is serialised to JSON. Must be undefined for a GET. */
+    readonly body?: unknown;
+}
+
+/** A successful response's status, exposed headers and decoded body. */
+export interface HttpResponse<T> {
+    /** The HTTP status code, in the 2xx range. */
+    readonly status: number;
+
+    /** The exposed response headers as a frozen, null-prototype record with lower-case names. Repeated names are joined with a comma and a space; set-cookie and set-cookie2 are omitted. */
+    readonly headers: Readonly<Record<string, string>>;
+
+    /** The response body, as the method that resolved it decodes it. */
+    readonly body: T;
+}
+
 /**
  * A fully-resolved outgoing request, as seen by request interceptors.
  */
@@ -158,6 +176,19 @@ export interface HttpClient {
     delete<T>(path: string, options?: HttpRequestOptions): Promise<T>;
 
     /**
+     * Send a request and resolve its status, exposed headers and decoded body.
+     *
+     * @param path - the API path, relative to the client's base URL
+     * @returns the response with parsed JSON, non-JSON text, or undefined for
+     * an empty body
+     * @throws {TypeError} when a GET is given a body other than undefined,
+     * before any interceptor runs
+     * @throws {@link HttpError} when the server returns a non-2xx status
+     * @throws {@link NetworkError} when the request cannot reach the server
+     */
+    send<T>(method: HttpMethod, path: string, options?: HttpSendOptions): Promise<HttpResponse<T>>;
+
+    /**
      * Download a response body as a Blob, for binary or file responses.
      *
      * @param path - the API path, relative to the client's base URL
@@ -166,4 +197,14 @@ export interface HttpClient {
      * @throws {@link NetworkError} when the request cannot reach the server
      */
     download(path: string, options?: HttpRequestOptions): Promise<Blob>;
+
+    /**
+     * Download a GET response with its status, exposed headers and Blob body.
+     *
+     * @param path - the API path, relative to the client's base URL
+     * @returns the response, its body as a Blob
+     * @throws {@link HttpError} when the server returns a non-2xx status
+     * @throws {@link NetworkError} when the request cannot reach the server
+     */
+    downloadResponse(path: string, options?: HttpRequestOptions): Promise<HttpResponse<Blob>>;
 }

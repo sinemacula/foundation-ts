@@ -212,6 +212,56 @@ describe('HttpError details', () => {
     });
 });
 
+describe('HttpError headers', () => {
+    it('defaults to a frozen, empty record without a prototype', () => {
+        const error = new HttpError(404, 'Not found');
+
+        expect(Object.keys(error.headers)).toStrictEqual([]);
+        expect(Object.isFrozen(error.headers)).toBe(true);
+        expect(Object.getPrototypeOf(error.headers)).toBeNull();
+        expect('constructor' in error.headers).toBe(false);
+    });
+
+    it('normalises the supplied headers as the adapter does', () => {
+        const error = new HttpError(429, 'Too many requests', null, {
+            headers: { 'Retry-After': '120', 'X-Trace': 'a', 'x-trace': 'b', 'Set-Cookie': 'session=secret' },
+        });
+
+        expect(Object.entries(error.headers)).toStrictEqual([
+            ['retry-after', '120'],
+            ['x-trace', 'a, b'],
+        ]);
+        expect(Object.isFrozen(error.headers)).toBe(true);
+    });
+
+    it('copies the supplied record, so a later change to it is not seen', () => {
+        const supplied: Record<string, string> = { etag: 'W/"1"' };
+        const error = new HttpError(412, 'Precondition failed', null, { headers: supplied });
+
+        supplied['etag'] = 'W/"2"';
+
+        expect(error.headers).toEqual({ etag: 'W/"1"' });
+    });
+
+    it.each([
+        ['HttpValidationError', new HttpValidationError(422, 'Invalid', null, {}, { headers: { ETag: '"1"' } })],
+        [
+            'QueryTooExpensiveError',
+            new QueryTooExpensiveError(
+                422,
+                'Too expensive',
+                null,
+                { parameter: 'limit', pointer: 'limit', reason: 'limit', limit: 100, actual: 500 },
+                { headers: { ETag: '"1"' } },
+            ),
+        ],
+        ['MaintenanceError', new MaintenanceError(503, 'Maintenance', null, { headers: { ETag: '"1"' } })],
+    ])('carries the headers on a %s', (_name, error) => {
+        expect(error.headers).toEqual({ etag: '"1"' });
+        expect(Object.getPrototypeOf(error.headers)).toBeNull();
+    });
+});
+
 describe('TimeoutError', () => {
     it('is a NetworkError named TimeoutError, never a CancelledError', () => {
         const cause = new Error('timer fired');
@@ -236,6 +286,26 @@ describe('ResponseParseError', () => {
         expect(error.cause).toBe(cause);
         expect(error).not.toBeInstanceOf(NetworkError);
         expect(error).not.toBeInstanceOf(HttpError);
+    });
+
+    it('defaults the headers to a frozen, empty record without a prototype', () => {
+        const error = new ResponseParseError(200, 'unparseable');
+
+        expect(Object.keys(error.headers)).toStrictEqual([]);
+        expect(Object.isFrozen(error.headers)).toBe(true);
+        expect(Object.getPrototypeOf(error.headers)).toBeNull();
+        expect(error).not.toHaveProperty('cause');
+    });
+
+    it('normalises the headers from its options and keeps the cause', () => {
+        const cause = new SyntaxError('Unexpected token <');
+        const error = new ResponseParseError(201, 'unparseable', {
+            cause,
+            headers: { Location: '/widgets/1', 'Set-Cookie2': 'session=secret' },
+        });
+
+        expect(Object.entries(error.headers)).toStrictEqual([['location', '/widgets/1']]);
+        expect(error.cause).toBe(cause);
     });
 });
 

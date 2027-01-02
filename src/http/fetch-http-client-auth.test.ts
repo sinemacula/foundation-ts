@@ -556,6 +556,73 @@ describe('FetchHttpClient - download interceptors and 401 handling', () => {
     });
 });
 
+describe('FetchHttpClient - send and downloadResponse interceptors and 401 handling', () => {
+    it('applies the interceptors to send and downloadResponse', async () => {
+        const fetchFn = makeFetch(async () => jsonResponse({}));
+        const client = makeClient(fetchFn, {
+            requestInterceptors: [createBearerTokenInterceptor({ getAccessToken: () => 'token-123' })],
+        });
+
+        await client.send('PATCH', '/widgets/1', { body: {} });
+        await client.downloadResponse('/files/1');
+
+        expect(sentAuthorizations(fetchFn)).toStrictEqual(['Bearer token-123', 'Bearer token-123']);
+    });
+
+    it.each([
+        ['send', (client: FetchHttpClient) => client.send('PATCH', '/secure', { body: { a: 1 } })],
+        ['downloadResponse', (client: FetchHttpClient) => client.downloadResponse('/secure')],
+    ] as const)('retries a %s once through the handler and resolves the retried headers', async (_method, invoke) => {
+        const fetchFn = vi
+            .fn<(...args: FetchArgs) => Promise<Response>>()
+            .mockResolvedValueOnce(new Response('', { status: 401, headers: { etag: '"stale"' } }))
+            .mockResolvedValueOnce(new Response('{}', { status: 200, headers: { etag: '"2"' } }));
+        const onUnauthorized = vi.fn().mockResolvedValue(true);
+        const client = makeClient(fetchFn, { onUnauthorized });
+
+        const response = await invoke(client);
+
+        expect(fetchFn).toHaveBeenCalledTimes(2);
+        expect(onUnauthorized).toHaveBeenCalledOnce();
+        expect(response.status).toBe(200);
+        expect(response.headers['etag']).toBe('"2"');
+    });
+
+    it('keeps the 401 with its challenge verbatim when the refresh is refused', async () => {
+        const challenge = 'Bearer realm="api", error="invalid_token", error_description="expired, refresh"';
+        const fetchFn = vi
+            .fn<(...args: FetchArgs) => Promise<Response>>()
+            .mockImplementation(
+                async () => new Response('', { status: 401, headers: { 'WWW-Authenticate': challenge } }),
+            );
+        const onUnauthorized = vi.fn().mockResolvedValue(false);
+        const onResponseError = vi.fn();
+        const client = makeClient(fetchFn, { onUnauthorized, onResponseError });
+
+        const error = await rejectionOf(client.send('GET', '/secure'), HttpError);
+
+        expect(error.status).toBe(401);
+        expect(error.headers['www-authenticate']).toBe(challenge);
+        expect(fetchFn).toHaveBeenCalledOnce();
+        expect(onResponseError).toHaveBeenCalledExactlyOnceWith(error, expect.objectContaining({ method: 'GET' }));
+    });
+
+    it('does not invoke the handler for a send that opts out of refresh', async () => {
+        const fetchFn = vi
+            .fn<(...args: FetchArgs) => Promise<Response>>()
+            .mockImplementation(async () => new Response('', { status: 401 }));
+        const onUnauthorized = vi.fn().mockResolvedValue(true);
+        const client = makeClient(fetchFn, { onUnauthorized });
+
+        await expect(client.send('POST', '/auth', { body: {}, retryOnUnauthorized: false })).rejects.toBeInstanceOf(
+            HttpError,
+        );
+
+        expect(onUnauthorized).not.toHaveBeenCalled();
+        expect(fetchFn).toHaveBeenCalledOnce();
+    });
+});
+
 describe('FetchHttpClient - network failure', () => {
     it('throws a NetworkError naming the request when fetch rejects', async () => {
         const cause = new TypeError('Failed to fetch');

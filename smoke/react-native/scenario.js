@@ -25,6 +25,7 @@ import {
 } from '@sinemacula/foundation/session/session-core';
 import { SessionError } from '@sinemacula/foundation/session/session-error';
 import { MemoryStorage } from '@sinemacula/foundation/storage/memory-storage';
+import { Headers } from 'whatwg-fetch';
 
 const BASE_URL = 'https://api.example.test';
 const SESSION_KEY = 'session';
@@ -39,6 +40,15 @@ const ROUTES = {
     'POST auth/sign-in': [200, { data: { access_token: 'access-1', expires_in: 3600, refresh_token: 'refresh-1' } }],
     'GET users/self': [200, { data: { id: 7, email: 'ada@example.test', first_name: 'Ada', last_name: 'Lovelace' } }],
     'POST auth/refresh': [200, { data: { access_token: 'access-2', expires_in: 3600, refresh_token: 'refresh-2' } }],
+    'GET widgets/1': [
+        200,
+        { data: { id: '1', name: 'Widget' } },
+        [
+            ['ETag', 'W/"1"'],
+            ['X-Trace', 'a'],
+            ['x-trace', 'b'],
+        ],
+    ],
     'GET orders': [
         422,
         {
@@ -70,7 +80,10 @@ function assertEqual(label, actual, expected) {
     }
 }
 
-/** A fetch stub answering ROUTES with minimal JSON responses. */
+/**
+ * A fetch stub answering ROUTES with minimal JSON responses, their headers
+ * built by the polyfill React Native ships.
+ */
 function scriptedFetch(url, init) {
     const route = ROUTES[`${init.method} ${url.slice(BASE_URL.length + 1)}`];
 
@@ -78,12 +91,12 @@ function scriptedFetch(url, init) {
         return Promise.reject(new ScenarioError(`Unexpected request: ${init.method} ${url}`));
     }
 
-    const [status, body] = route;
+    const [status, body, headers = []] = route;
 
     return Promise.resolve({
         ok: status < 400,
         status,
-        headers: { get: name => (name.toLowerCase() === 'content-type' ? 'application/json' : null) },
+        headers: new Headers([['Content-Type', 'application/json'], ...headers]),
         text: () => Promise.resolve(JSON.stringify(body)),
     });
 }
@@ -188,6 +201,19 @@ async function validation() {
     return { name: error.name, status: error.status, message: error.message, errors: error.errors };
 }
 
+/** Read an entity tag and a repeated header through send. */
+async function responseHeaders() {
+    const http = new FetchHttpClient({ baseUrl: BASE_URL, fetchFn: scriptedFetch });
+    const { status, headers, body } = await http.send('GET', 'widgets/1');
+
+    assertEqual('response status', status, 200);
+    assertEqual('entity tag', headers['etag'], 'W/"1"');
+    assertEqual('repeated header', headers['x-trace'], 'a, b');
+    assertEqual('frozen headers', [Object.isFrozen(headers), Object.getPrototypeOf(headers)], [true, null]);
+
+    return { status, headers: { ...headers }, body };
+}
+
 /** Compile a list query and check it against the literal src produces. */
 function query() {
     const compiled = ApiQuery.create()
@@ -210,5 +236,11 @@ function query() {
  * Run every step in order and return the report.
  */
 export async function runScenario() {
-    return { boot: await boot(), session: await session(), validation: await validation(), query: query() };
+    return {
+        boot: await boot(),
+        session: await session(),
+        validation: await validation(),
+        responseHeaders: await responseHeaders(),
+        query: query(),
+    };
 }

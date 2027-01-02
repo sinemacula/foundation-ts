@@ -26,6 +26,10 @@ const config: KnipConfig = {
     project: ['src/**/*.ts', 'test/**/*.ts', 'bench/**/*.ts', 'scripts/**/*.mjs', 'smoke/**/*.{js,mjs}'],
     ignoreBinaries: ['qlty'],
     ignoreExportsUsedInFile: true,
+    // The React Native fixture declares its own dependencies.
+    ignoreIssues: {
+        'smoke/react-native/**': ['unlisted'],
+    },
 };
 
 export default config;

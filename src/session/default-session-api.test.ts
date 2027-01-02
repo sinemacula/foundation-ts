@@ -10,7 +10,7 @@ import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { createBearerTokenInterceptor } from '../http/bearer-token-interceptor';
 import type { FetchHttpClientOptions } from '../http/fetch-http-client';
 import { FetchHttpClient } from '../http/fetch-http-client';
-import type { HttpClient, HttpRequestOptions } from '../http/http-client';
+import type { HttpClient, HttpMethod, HttpRequestOptions, HttpResponse, HttpSendOptions } from '../http/http-client';
 import { ApiErrorCode, HttpError, NetworkError, TimeoutError } from '../http/http-error';
 import type { DefaultSessionApiOptions } from './default-session-api';
 import { createDefaultSessionApi } from './default-session-api';
@@ -118,10 +118,24 @@ class FakeHttpClient implements HttpClient {
     }
 
     /**
+     * Record a call and wrap its outcome in a 200 response.
+     */
+    async send<T>(method: HttpMethod, path: string, options?: HttpSendOptions): Promise<HttpResponse<T>> {
+        return { status: 200, headers: {}, body: await this.#consume<T>(method, path, options?.body, options) };
+    }
+
+    /**
      * Record a download.
      */
     download(path: string, options?: HttpRequestOptions): Promise<Blob> {
         return this.#consume('DOWNLOAD', path, undefined, options);
+    }
+
+    /**
+     * Record a download and wrap its outcome in a 200 response.
+     */
+    async downloadResponse(path: string, options?: HttpRequestOptions): Promise<HttpResponse<Blob>> {
+        return { status: 200, headers: {}, body: await this.#consume<Blob>('DOWNLOAD', path, undefined, options) };
     }
 
     /**

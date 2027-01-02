@@ -7,7 +7,7 @@
 
 import { describe, expect, expectTypeOf, it } from 'vitest';
 
-import type { HttpClient, HttpRequestOptions } from '../http/http-client';
+import type { HttpClient, HttpMethod, HttpRequestOptions, HttpResponse, HttpSendOptions } from '../http/http-client';
 import { ApiQuery } from './api-query';
 import type { ListResult, RawRecord } from './envelope';
 import { QueryError } from './query-error';
@@ -100,10 +100,25 @@ class FakeHttpClient implements HttpClient {
     }
 
     /**
+     * Record a call and resolve with the next queued payload as a 200 body.
+     */
+    async send<T>(method: HttpMethod, path: string, options?: HttpSendOptions): Promise<HttpResponse<T>> {
+        return { status: 200, headers: {}, body: await this.#consume<T>(method, path, options?.body, options) };
+    }
+
+    /**
      * Record a download call and resolve with the next queued payload.
      */
     download(path: string, options?: HttpRequestOptions): Promise<Blob> {
         return this.#consume('DOWNLOAD', path, undefined, options);
+    }
+
+    /**
+     * Record a download call and resolve with the next queued payload as a 200
+     * body.
+     */
+    async downloadResponse(path: string, options?: HttpRequestOptions): Promise<HttpResponse<Blob>> {
+        return { status: 200, headers: {}, body: await this.#consume<Blob>('DOWNLOAD', path, undefined, options) };
     }
 
     /**

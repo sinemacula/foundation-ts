@@ -5,6 +5,8 @@
  * @copyright   2026 Sine Macula Limited
  */
 
+import { toResponseHeaders } from './response-headers';
+
 /**
  * The internal error codes the API error envelope carries in `error.code`.
  */
@@ -74,6 +76,12 @@ export class CancelledError extends Error {
     }
 }
 
+/** Construction options for {@link ResponseParseError}. */
+export interface ResponseParseErrorOptions extends ErrorOptions {
+    /** The response headers; names are lower-cased, a repeated name's values joined, and set-cookie and set-cookie2 omitted. */
+    readonly headers?: Readonly<Record<string, string>>;
+}
+
 /**
  * A success response declared a JSON body that does not parse, such as an HTML
  * page served with a JSON content type.
@@ -82,15 +90,20 @@ export class ResponseParseError extends Error {
     /** The HTTP status code of the response. */
     readonly status: number;
 
-    constructor(status: number, message: string, options?: ErrorOptions) {
+    /** The response headers, keyed by lower-case name; empty when none were supplied. */
+    readonly headers: Readonly<Record<string, string>>;
+
+    constructor(status: number, message: string, options?: ResponseParseErrorOptions) {
         super(message, options);
         this.name = 'ResponseParseError';
         this.status = status;
+        this.headers = toResponseHeaders(Object.entries(options?.headers ?? {}));
     }
 }
 
 /**
- * The API error envelope's identifying fields, when the body carried them.
+ * What a non-success response carried besides its status and body: the API
+ * error envelope's identifying fields and the response headers.
  */
 export interface HttpErrorDetails {
     /** The API's internal error code, such as {@link ApiErrorCode.NotFound}. */
@@ -98,6 +111,9 @@ export interface HttpErrorDetails {
 
     /** The API's short, human-readable error title. */
     readonly title?: string | null;
+
+    /** The response headers; names are lower-cased, a repeated name's values joined, and set-cookie and set-cookie2 omitted. */
+    readonly headers?: Readonly<Record<string, string>>;
 }
 
 /**
@@ -116,6 +132,9 @@ export class HttpError extends Error {
     /** The API's error title, or null when the body did not carry one. */
     readonly title: string | null;
 
+    /** The response headers, keyed by lower-case name; empty when none were supplied. */
+    readonly headers: Readonly<Record<string, string>>;
+
     constructor(status: number, message: string, payload: unknown = null, details: HttpErrorDetails = {}) {
         super(message);
         this.name = 'HttpError';
@@ -123,6 +142,7 @@ export class HttpError extends Error {
         this.payload = payload;
         this.code = details.code ?? null;
         this.title = details.title ?? null;
+        this.headers = toResponseHeaders(Object.entries(details.headers ?? {}));
     }
 }
 

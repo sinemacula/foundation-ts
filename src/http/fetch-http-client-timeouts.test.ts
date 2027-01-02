@@ -435,6 +435,61 @@ describe('FetchHttpClient - request timeout', () => {
     });
 });
 
+describe('FetchHttpClient - send and downloadResponse timeouts and cancellation', () => {
+    beforeEach(() => {
+        vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+        vi.useRealTimers();
+    });
+
+    it.each([
+        ['send', (client: FetchHttpClient) => client.send('POST', '/widgets', { body: {} })],
+        ['downloadResponse', (client: FetchHttpClient) => client.downloadResponse('/files/1')],
+    ] as const)('covers the body read of a %s, rejecting with a reported TimeoutError', async (_method, invoke) => {
+        const onResponseError = vi.fn();
+        const client = makeClient(makeHangingBodyFetch(), { timeout: 5_000, onResponseError });
+
+        const pending = rejectionOf(invoke(client), TimeoutError);
+
+        await vi.advanceTimersByTimeAsync(5_000);
+
+        const error = await pending;
+
+        expect(error).not.toHaveProperty('headers');
+        expect(onResponseError).toHaveBeenCalledExactlyOnceWith(error, expect.anything());
+    });
+
+    it.each([
+        ['send', (client: FetchHttpClient, signal: AbortSignal) => client.send('GET', '/widgets', { signal })],
+        [
+            'downloadResponse',
+            (client: FetchHttpClient, signal: AbortSignal) => client.downloadResponse('/files/1', { signal }),
+        ],
+    ] as const)('cancels a %s the caller aborts mid-body without reporting it', async (_method, invoke) => {
+        const onResponseError = vi.fn();
+        const client = makeClient(makeHangingBodyFetch(), { timeout: 5_000, onResponseError });
+        const caller = new AbortController();
+
+        const pending = rejectionOf(invoke(client, caller.signal), CancelledError);
+
+        await vi.advanceTimersByTimeAsync(10);
+        caller.abort();
+
+        expect(await pending).not.toHaveProperty('headers');
+        expect(onResponseError).not.toHaveBeenCalled();
+    });
+
+    it('rejects a network failure of a send with a NetworkError carrying no headers', async () => {
+        const client = makeClient(makeFetch(() => Promise.reject(new TypeError('Failed to fetch'))));
+
+        const error = await rejectionOf(client.send('PUT', '/widgets/1', { body: {} }), NetworkError);
+
+        expect(error).not.toHaveProperty('headers');
+    });
+});
+
 describe('FetchHttpClient - body read failures', () => {
     it('maps a connection reset mid-body to a NetworkError', async () => {
         const client = makeClient(makeFetch(async () => resetBodyResponse()));

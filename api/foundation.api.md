@@ -524,7 +524,7 @@ export declare function createBearerTokenInterceptor(provider: AccessTokenProvid
 Exported as `@sinemacula/foundation/http/fetch-http-client`.
 
 ```ts
-import type { HttpClient, HttpRequestOptions, RequestInterceptor, ResponseErrorHandler, TransportObserver, UnauthorizedHandler } from "./http-client.js";
+import type { HttpClient, HttpMethod, HttpRequestOptions, HttpResponse, HttpSendOptions, RequestInterceptor, ResponseErrorHandler, TransportObserver, UnauthorizedHandler } from "./http-client.js";
 export interface RetryBackoff {
     delayFor(attempt: number): number;
 }
@@ -551,7 +551,9 @@ export declare class FetchHttpClient implements HttpClient {
     put<T>(path: string, body?: unknown, options?: HttpRequestOptions): Promise<T>;
     patch<T>(path: string, body?: unknown, options?: HttpRequestOptions): Promise<T>;
     delete<T>(path: string, options?: HttpRequestOptions): Promise<T>;
+    send<T>(method: HttpMethod, path: string, options?: HttpSendOptions): Promise<HttpResponse<T>>;
     download(path: string, options?: HttpRequestOptions): Promise<Blob>;
+    downloadResponse(path: string, options?: HttpRequestOptions): Promise<HttpResponse<Blob>>;
 }
 ```
 
@@ -571,6 +573,14 @@ export interface HttpRequestOptions {
     readonly retryOnUnauthorized?: boolean;
     readonly notifyOnError?: boolean;
 }
+export interface HttpSendOptions extends HttpRequestOptions {
+    readonly body?: unknown;
+}
+export interface HttpResponse<T> {
+    readonly status: number;
+    readonly headers: Readonly<Record<string, string>>;
+    readonly body: T;
+}
 export interface HttpRequest {
     readonly method: HttpMethod;
     readonly url: string;
@@ -588,7 +598,9 @@ export interface HttpClient {
     put<T>(path: string, body?: unknown, options?: HttpRequestOptions): Promise<T>;
     patch<T>(path: string, body?: unknown, options?: HttpRequestOptions): Promise<T>;
     delete<T>(path: string, options?: HttpRequestOptions): Promise<T>;
+    send<T>(method: HttpMethod, path: string, options?: HttpSendOptions): Promise<HttpResponse<T>>;
     download(path: string, options?: HttpRequestOptions): Promise<Blob>;
+    downloadResponse(path: string, options?: HttpRequestOptions): Promise<HttpResponse<Blob>>;
 }
 ```
 
@@ -636,19 +648,25 @@ export declare class TimeoutError extends NetworkError {
 export declare class CancelledError extends Error {
     constructor(message: string, options?: ErrorOptions);
 }
+export interface ResponseParseErrorOptions extends ErrorOptions {
+    readonly headers?: Readonly<Record<string, string>>;
+}
 export declare class ResponseParseError extends Error {
     readonly status: number;
-    constructor(status: number, message: string, options?: ErrorOptions);
+    readonly headers: Readonly<Record<string, string>>;
+    constructor(status: number, message: string, options?: ResponseParseErrorOptions);
 }
 export interface HttpErrorDetails {
     readonly code?: number | null;
     readonly title?: string | null;
+    readonly headers?: Readonly<Record<string, string>>;
 }
 export declare class HttpError extends Error {
     readonly status: number;
     readonly payload: unknown;
     readonly code: number | null;
     readonly title: string | null;
+    readonly headers: Readonly<Record<string, string>>;
     constructor(status: number, message: string, payload?: unknown, details?: HttpErrorDetails);
 }
 export declare class HttpValidationError extends HttpError {

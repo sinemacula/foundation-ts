@@ -21,6 +21,7 @@ const INTERNAL_MODULES = [
     'analytics/console-analytics-tracker',
     'http/abort-scope',
     'http/response-error',
+    'http/response-headers',
     'logging/console-logger',
     'realtime/test-support/realtime-contract-cases',
     'reporting/console-error-reporter',
