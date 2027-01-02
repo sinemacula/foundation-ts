@@ -168,6 +168,34 @@ export type RefreshOutcome<P extends PendingAuthentication = PendingAuthenticati
       };
 
 /**
+ * What replacing the access token through the session core did.
+ *
+ * - `replaced`: the state holds the session the token was issued for, now
+ *   carrying it, persisted
+ * - `failed`: the exchange lock failed and nothing changed, or the token could
+ *   not be persisted and is kept in state as an unsaved rotation, which a later
+ *   hydration or refresh retries persisting, subject to supersession
+ * - `superseded`: the state holds no session, or not the one the token was
+ *   issued for, so the token was discarded
+ */
+export type AccessTokenReplacementOutcome =
+    | {
+          /** The state holds the session the token was issued for, carrying the token. */
+          readonly kind: 'replaced';
+      }
+    | {
+          /** The token was not persisted. */
+          readonly kind: 'failed';
+
+          /** The underlying failure. */
+          readonly error: unknown;
+      }
+    | {
+          /** The token was not issued for the session the state holds. */
+          readonly kind: 'superseded';
+      };
+
+/**
  * Classify a failed refresh request.
  *
  * A 401 is the server refusing the refresh credential. A transport failure

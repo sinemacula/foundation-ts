@@ -144,8 +144,9 @@ function composeResponseErrorHandler<T extends FoundationConfig>(
 
 /**
  * Build the default handler for unexpected request failures. Validation
- * failures are left to the form and 401s to the refresh flow; the toast and
- * reporting services are resolved on every call.
+ * failures are left to the form and 401s to the refresh flow or the
+ * application's step-up; the toast and reporting services are resolved on every
+ * call.
  *
  * @param toastKey - the application's toast key, or undefined to capture only
  */

@@ -34,6 +34,7 @@ import {
 import { toResponseError } from './response-error';
 import { toResponseHeaders } from './response-headers';
 import { parseRetryAfter } from './retry-after';
+import { readStepUpChallenge } from './step-up-challenge';
 
 /**
  * A delay strategy spacing retry attempts, such as an
@@ -88,7 +89,7 @@ export interface FetchHttpClientOptions {
     /** Interceptors applied to each request in registration order. */
     readonly requestInterceptors?: readonly RequestInterceptor[];
 
-    /** Handler invoked on a 401 to attempt a refresh-and-retry. */
+    /** Handler invoked on a 401, other than a step-up challenge, to attempt a refresh-and-retry. */
     readonly onUnauthorized?: UnauthorizedHandler;
 
     /** Told of each final request failure; see {@link ResponseErrorHandler}. */
@@ -458,9 +459,10 @@ export class FetchHttpClient implements HttpClient {
 
     /**
      * Run the unauthorized handler with the request that received an eligible
-     * 401. A rejecting handler counts as a failed refresh, so the original 401
-     * stands; a caller abort stops the wait but never the handler, whose work
-     * may be shared with other requests.
+     * 401. A step-up challenge is never eligible, because it asks for
+     * additional or more recent authentication. A rejecting handler counts as a
+     * failed refresh, so the original 401 stands; a caller abort stops the wait
+     * but never the handler, whose work may be shared with other requests.
      *
      * @param request - the resolved request that received the failure
      * @param context - marks the handler as invoked for this call
@@ -474,11 +476,7 @@ export class FetchHttpClient implements HttpClient {
     ): Promise<boolean> {
         const { options, shouldRetryUnauthorized } = sendRequest;
         const handler = this.#onUnauthorized;
-        const eligible =
-            error instanceof HttpError &&
-            error.status === 401 &&
-            shouldRetryUnauthorized &&
-            options?.retryOnUnauthorized !== false;
+        const eligible = shouldRetryUnauthorized && options?.retryOnUnauthorized !== false && isRefreshable(error);
 
         if (!eligible || handler === null) {
             return false;
@@ -850,6 +848,13 @@ function requestedWait(policy: RetryPolicy, { status, headers }: ResponseHead): 
     const value = RETRY_AFTER_STATUSES.has(status) ? headers['retry-after'] : undefined;
 
     return value === undefined ? null : parseRetryAfter(value, policy.now?.());
+}
+
+/**
+ * Determine whether a failure is a 401 other than a step-up challenge.
+ */
+function isRefreshable(error: unknown): boolean {
+    return error instanceof HttpError && error.status === 401 && readStepUpChallenge(error) === null;
 }
 
 /**

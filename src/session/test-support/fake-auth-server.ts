@@ -1,6 +1,7 @@
 /**
  * In-memory authentication server for session tests: rotation, grace, replay,
- * supersession and sign-out as the authentication package applies them.
+ * supersession, sign-out and step-up as the authentication package applies
+ * them.
  *
  * @author      Ben Carey <bdmc@sinemacula.co.uk>
  * @copyright   2026 Sine Macula Limited
@@ -209,6 +210,23 @@ export class FakeAuthServer {
     }
 
     /**
+     * Issue a new access token for the live session a bearer token belongs to,
+     * as a confirmation endpoint does once the person has confirmed who they
+     * are, leaving its rotation and the cookie jar untouched.
+     *
+     * @throws {@link HttpError} 401 when the bearer belongs to no live session
+     */
+    stepUp(accessToken: string | null): Pick<SessionTokens, 'accessToken' | 'expiresAtEpochMs'> {
+        const record = this.#bearer(accessToken);
+
+        if (record === undefined) {
+            throw refused();
+        }
+
+        return this.#grant(record);
+    }
+
+    /**
      * Build one context's gateway over the server.
      */
     api(options: FakeAuthApiOptions): SessionApi<SessionUser, PasswordCredentials> {
@@ -408,17 +426,26 @@ export class FakeAuthServer {
      * when the refresh token travels in it.
      */
     #issue(record: SessionRecord): SessionTokens {
-        const accessToken = `access-${record.id}-${String(this.#next())}`;
-        const expiresAt = this.#now() + this.#accessTtlMs;
+        const { accessToken, expiresAtEpochMs } = this.#grant(record);
         const refreshToken = `refresh-${record.id}-${String(record.rotation)}`;
-
-        this.#grants.set(accessToken, { session: record.id, expiresAt });
 
         if (this.#cookie && !this.#cookiesBlocked) {
             this.#jar = refreshToken;
         }
 
-        return { accessToken, refreshToken: this.#cookie ? null : refreshToken, expiresAtEpochMs: expiresAt };
+        return { accessToken, refreshToken: this.#cookie ? null : refreshToken, expiresAtEpochMs };
+    }
+
+    /**
+     * Issue an access token for a session.
+     */
+    #grant(record: SessionRecord): Pick<SessionTokens, 'accessToken' | 'expiresAtEpochMs'> {
+        const accessToken = `access-${record.id}-${String(this.#next())}`;
+        const expiresAt = this.#now() + this.#accessTtlMs;
+
+        this.#grants.set(accessToken, { session: record.id, expiresAt });
+
+        return { accessToken, expiresAtEpochMs: expiresAt };
     }
 
     /**

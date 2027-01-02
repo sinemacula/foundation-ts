@@ -19,6 +19,8 @@ import {
     logoutSession,
     refreshSession,
     rehydrateSessionUser,
+    replaceAccessToken,
+    sessionIdentity,
 } from './session-core';
 import { SessionError } from './session-error';
 import type { SessionState } from './session-state';
@@ -245,6 +247,23 @@ describe('session core over key-value persistence', () => {
         expect(storedOf(storage)).toStrictEqual(storedSession(3, 'lineage-2', b.state));
         expect(b.state.user).not.toBeNull();
         expect(server.requests.map(request => request.operation)).not.toContain('logout');
+    });
+
+    it('lets the other context hydrate a replaced access token, keeping its user', async () => {
+        const { a, b, storage, server } = await signedIn();
+        const user = b.state.user;
+        const session = sessionIdentity(a.state);
+        const issued = server.stepUp(a.state.accessToken);
+
+        await expect(replaceAccessToken(a.state, a.context, { session, ...issued })).resolves.toStrictEqual({
+            kind: 'replaced',
+        });
+        await hydrateSession(b.state, b.context);
+
+        expect(b.state).toStrictEqual({ ...a.state, user });
+        expect(b.state.accessToken).toBe(issued.accessToken);
+        expect(b.state.user).not.toBeNull();
+        expect(storedOf(storage)).toStrictEqual(storedSession(2, 'lineage-1', b.state));
     });
 
     it('ends a context hydrated mid-rotation on the rotated pair, keeping its user', async () => {

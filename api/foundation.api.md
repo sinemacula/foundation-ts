@@ -717,6 +717,18 @@ Exported as `@sinemacula/foundation/http/retry-after`.
 export declare function parseRetryAfter(value: string | null | undefined, now?: number): number | null;
 ```
 
+## dist/http/step-up-challenge.d.ts
+
+Exported as `@sinemacula/foundation/http/step-up-challenge`.
+
+```ts
+export interface StepUpChallenge {
+    readonly acrValues: readonly string[];
+    readonly maxAgeSeconds: number | null;
+}
+export declare function readStepUpChallenge(error: unknown): StepUpChallenge | null;
+```
+
 ## dist/http/token-refresh-coordinator.d.ts
 
 Exported as `@sinemacula/foundation/http/token-refresh-coordinator`.
@@ -1501,7 +1513,7 @@ Exported as `@sinemacula/foundation/session/session-core`.
 ```ts
 import type { PasswordCredentials, SessionApi, SessionDevice } from "./session-api.js";
 import type { SessionLock } from "./session-lock.js";
-import type { LoginOutcome, PendingAuthentication, RefreshOutcome } from "./session-outcomes.js";
+import type { AccessTokenReplacementOutcome, LoginOutcome, PendingAuthentication, RefreshOutcome } from "./session-outcomes.js";
 import type { SessionPersistence } from "./session-persistence.js";
 import type { SessionState } from "./session-state.js";
 import type { SessionUser } from "./session-user.js";
@@ -1512,10 +1524,16 @@ export interface SessionCoreContext<U extends SessionUser = SessionUser, C = Pas
     readonly createLineage: () => string;
     readonly exchangeLock?: SessionLock;
 }
+export interface AccessTokenReplacement {
+    readonly session: object | null;
+    readonly accessToken: string;
+    readonly expiresAtEpochMs: number | null;
+}
 export declare function createInitialSessionState<U extends SessionUser = SessionUser>(): SessionState<U>;
 export declare function hydrateSession<U extends SessionUser, C>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C>): Promise<void>;
 export declare function loginWithCredentials<U extends SessionUser, C, P extends PendingAuthentication = PendingAuthentication>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C, P>, credentials: C): Promise<LoginOutcome<P>>;
 export declare function refreshSession<U extends SessionUser, C, P extends PendingAuthentication = PendingAuthentication>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C, P>): Promise<RefreshOutcome<P>>;
+export declare function replaceAccessToken<U extends SessionUser, C>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C>, replacement: AccessTokenReplacement): Promise<AccessTokenReplacementOutcome>;
 export declare function logoutSession<U extends SessionUser, C>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C>): Promise<void>;
 export declare function clearSession<U extends SessionUser, C>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C>): Promise<void>;
 export declare function rehydrateSessionUser<U extends SessionUser, C>(state: SessionState<U>, context: SessionCoreContext<NoInfer<U>, C>): Promise<void>;
@@ -1594,6 +1612,14 @@ export type RefreshOutcome<P extends PendingAuthentication = PendingAuthenticati
     readonly reason?: RefreshRejectionReason;
 } | {
     readonly kind: Exclude<RefreshFailureKind, "rejected">;
+    readonly error: unknown;
+} | {
+    readonly kind: "superseded";
+};
+export type AccessTokenReplacementOutcome = {
+    readonly kind: "replaced";
+} | {
+    readonly kind: "failed";
     readonly error: unknown;
 } | {
     readonly kind: "superseded";
@@ -1719,6 +1745,7 @@ Exported as `@sinemacula/foundation/session/test-support/fake-auth-server`.
 
 ```ts
 import type { PasswordCredentials, SessionApi } from "../session-api.js";
+import type { SessionTokens } from "../session-tokens.js";
 import type { SessionUser } from "../session-user.js";
 export type FakeRevocationReason = "signed_out" | "rotation_reuse" | "superseded";
 export type FakeAuthOperation = "login" | "refresh" | "logout" | "currentUser";
@@ -1756,6 +1783,7 @@ export declare class FakeAuthServer {
     sessions(): FakeServerSession[];
     sessionOf(accessToken: string | null): FakeServerSession | undefined;
     issuerOf(accessToken: string | null): FakeServerSession | undefined;
+    stepUp(accessToken: string | null): Pick<SessionTokens, "accessToken" | "expiresAtEpochMs">;
     api(options: FakeAuthApiOptions): SessionApi<SessionUser, PasswordCredentials>;
 }
 ```
