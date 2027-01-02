@@ -316,6 +316,7 @@ type CaptureOverrides = Partial<
         | 'contributions'
         | 'onResponseError'
         | 'onTransport'
+        | 'retry'
         | 'unexpectedErrorToastKey'
     >
 >;
@@ -333,6 +334,7 @@ function captureTools(overrides: CaptureOverrides = {}): WireHttpClientTools<Fou
         ...(overrides.interceptors === undefined ? {} : { interceptors: overrides.interceptors }),
         ...(overrides.onResponseError === undefined ? {} : { onResponseError: overrides.onResponseError }),
         ...(overrides.onTransport === undefined ? {} : { onTransport: overrides.onTransport }),
+        ...(overrides.retry === undefined ? {} : { retry: overrides.retry }),
         ...(overrides.unexpectedErrorToastKey === undefined
             ? {}
             : { unexpectedErrorToastKey: overrides.unexpectedErrorToastKey }),
@@ -446,6 +448,54 @@ describe('wireHttpClient', () => {
             await client.get<OkBody>('ping');
 
             expect(onTransport.mock.calls).toStrictEqual([[true, expect.objectContaining({ method: 'GET' })]]);
+        });
+
+        it('retries a transient GET failure under the given retry policy', async () => {
+            const stub = createFetchStub(
+                () => new Response('', { status: 503 }),
+                () => jsonOk(),
+            );
+            const client = wireHttpClient({
+                config: createConfig(),
+                fetchFn: stub.fetchFn,
+                contributions: createContributions(),
+                retry: { attempts: 1, backoff: { delayFor: () => 0 } },
+            });
+
+            await expect(client.get<OkBody>('ping')).resolves.toStrictEqual({ ok: true });
+            expect(stub.urls).toHaveLength(2);
+        });
+
+        it('makes a single attempt without a retry policy', async () => {
+            const stub = createFetchStub(
+                () => new Response('', { status: 503 }),
+                () => jsonOk(),
+            );
+            const client = wireHttpClient({
+                config: createConfig(),
+                fetchFn: stub.fetchFn,
+                contributions: createContributions(),
+            });
+
+            await expect(client.get('ping', { notifyOnError: false })).rejects.toBeInstanceOf(HttpError);
+            expect(stub.urls).toHaveLength(1);
+        });
+
+        it('rejects an out-of-range retry bound and installs no client', () => {
+            /**
+             * Wire the client with an out-of-range Retry-After bound.
+             */
+            const wire = (): HttpClient =>
+                wireHttpClient({
+                    config: createConfig(),
+                    fetchFn: failingFetch,
+                    contributions: createContributions(),
+                    retry: { maxRetryAfter: Infinity },
+                });
+
+            expect(wire).toThrow(RangeError);
+            expect(wire).toThrow('The retry maxRetryAfter must be a number from 0 to 2147483647 ms, got Infinity.');
+            expect(() => api()).toThrow('http client accessed before initialisation');
         });
 
         it('runs preset interceptors before module interceptors', async () => {
@@ -697,11 +747,18 @@ describe('wireHttpClient', () => {
             expect(typeof tools.onResponseError).toBe('function');
         });
 
-        it('defaults tools.onUnauthorized and tools.onTransport to null when none is wired', () => {
+        it('defaults tools.onUnauthorized, tools.onTransport and tools.retry to null when none is wired', () => {
             const tools = captureTools();
 
             expect(tools.onUnauthorized).toBeNull();
             expect(tools.onTransport).toBeNull();
+            expect(tools.retry).toBeNull();
+        });
+
+        it('hands the factory the retry policy without validating it', () => {
+            const retry = { attempts: 3, maxRetryAfter: Infinity };
+
+            expect(captureTools({ retry }).retry).toBe(retry);
         });
 
         it('hands the factory the transport observer', () => {
