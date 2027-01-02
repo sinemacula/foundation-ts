@@ -414,9 +414,9 @@ it as the `authenticated` result's `details`, never inside `tokens`, and names i
 answers and before the session is installed, so it arrives even when the sign-in then fails or is superseded; receiving
 it does not mean the sign-in succeeded. The core puts it in no state, persisted session, outcome or error of its own,
 and drops it when no `onDetails` is given. A synchronous throw from `onDetails` fails the sign-in, discarding the issued
-session, and propagates unchanged, so keep the details out of it; a returned promise is ignored. A context or call that
-stops before the details type reads them as `unknown`. The default gateway returns none; an API that sends them
-implements `SessionApi`.
+session, and propagates unchanged, so keep the details out of what it throws. A returned promise is neither awaited nor
+handled. A context or call that stops before the details type reads them as `unknown`. The default gateway returns none;
+an API that sends them implements `SessionApi`.
 
 ```ts
 interface RecoveryDetails {

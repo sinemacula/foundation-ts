@@ -75,7 +75,7 @@ export interface SessionCoreContext<
  * Options for one sign-in through {@link loginWithCredentials}.
  */
 export interface LoginOptions<D = unknown> {
-    /** Receive the details the gateway returned with the issued tokens, at most once and synchronously, as soon as it answers and before the session is installed, even when the sign-in then fails or is superseded; a synchronous throw fails the sign-in and propagates unchanged, and a returned promise is ignored. */
+    /** Receive the details the gateway returned with the issued tokens, at most once and synchronously, as soon as it answers and before the session is installed, even when the sign-in then fails or is superseded; a synchronous throw fails the sign-in and propagates unchanged, and a returned promise is neither awaited nor handled. */
     readonly onDetails?: (details: D) => void;
 }
 
