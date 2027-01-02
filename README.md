@@ -511,9 +511,10 @@ destination that needs a further step. Anything else, such as a proxy's 502 or 5
 cannot be read, is `unconfirmed`, and so is anything the gateway throws.
 
 Under the exchange lock the switch first catches up with the persisted session, so it presents the newest refresh token.
-The destination's session is persisted, then installed under a new lineage: `sessionIdentity` changes, every other
-context adopts it as another session and loads its user again, and refreshes, replacements and switches captured against
-the earlier session are superseded without a request. The user is then loaded outside the lock. The outcome is:
+The destination's session is persisted, then installed under a new lineage: `sessionIdentity` changes, other contexts
+adopt it as another session when they next read the store, dropping their user for `rehydrateSessionUser` to load again,
+and refreshes, replacements and switches captured against the earlier session are superseded without a request. The user
+is then loaded outside the lock. The outcome is:
 
 - `switched`, holding the destination's session and its user;
 - `switchedWithoutUser` when the user could not be loaded, keeping the switched session: load the user again with
@@ -522,16 +523,18 @@ the earlier session are superseded without a request. The user is then loaded ou
 - `interactionRequired`, clearing the session from state and persistence without a server sign-out and handing back the
   pending session, which `loginWithCredentials` completes through a gateway that accepts the pending credential;
 - `rejected`, clearing the session, with the gateway's `reason` when known;
-- `unconfirmed`, clearing the session too, without a server sign-out, since a refresh inside the server's grace window,
-  or a cookie the lost answer set, could otherwise install the destination's tokens under the earlier user; sign in
-  again;
+- `unconfirmed`, clearing the session too, since a refresh inside the server's grace window, or a cookie the lost answer
+  set, could otherwise install the destination's tokens under the earlier user; sign in again. A switch that presented
+  no refresh token, as in cookie transport, then attempts a server sign-out with the tokens it held, which deletes such
+  a cookie; one that presented a refresh token sends none, since that token may be spent;
 - `failed`, keeping the session when nothing was sent or the server proved it did not switch, and resetting the state
   and signing the destination's session out on the server when it could not be persisted;
 - `superseded` when the state held no session, or it was signed out or replaced meanwhile; a switched session that is
   discarded is signed out on the server.
 
 When a pending, refused or unconfirmed session cannot be cleared from persistence, the switch discards it from state and
-reports `failed`, but the stored session stays readable by other contexts, one of which may refresh it.
+reports `failed`, but the stored session stays readable by other contexts, one of which may refresh it, unless the
+sign-out an unconfirmed switch attempts in cookie transport has deleted the cookie.
 
 ```ts
 interface Workspace {

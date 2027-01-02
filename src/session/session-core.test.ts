@@ -3113,14 +3113,15 @@ describe('switchSession', () => {
     });
 
     it.each([
-        ['body', tokens('a')],
-        ['cookie', tokens('a', { refreshToken: null })],
+        ['body', tokens('a'), []],
+        ['cookie', tokens('a', { refreshToken: null }), [tokens('a', { refreshToken: null })]],
     ])(
         'treats a failure the gateway throws as unconfirmed, clearing the session, in %s transport',
-        async (_label, held) => {
+        async (_label, held, logouts) => {
             const { state, api, persistence, context } = await signedIn(held);
             const failure = new NetworkError('offline');
             api.switches.push(failure);
+            api.logouts.push(new Error('offline'));
 
             await expect(switchSession(state, context, NORTH)).resolves.toStrictEqual({
                 kind: 'unconfirmed',
@@ -3128,7 +3129,85 @@ describe('switchSession', () => {
             });
             expect(state).toStrictEqual(createInitialSessionState());
             expect(persistence.snapshot).toStrictEqual({ revision: 2, session: null });
+            expect(api.logoutCalls).toStrictEqual(logouts);
+        },
+    );
+
+    it('signs an unconfirmed switch that presented no refresh token out once its clear lands, holding the exchange lock', async () => {
+        const held = tokens('a', { refreshToken: null });
+        const { state, other, api, persistence, context } = await twoSignedIn(held);
+        const gate = deferred<undefined>();
+        const logout = deferred<undefined>();
+        api.switches.push({ kind: 'unconfirmed', error: new HttpError(502, 'Bad Gateway.') });
+        api.logouts.push(logout.promise);
+        persistence.clearGate = gate.promise;
+
+        const switching = switchSession(state, context, NORTH);
+
+        await flush();
+        const next = refreshSession(other, context);
+
+        await flush();
+        expect(api.logoutCalls).toStrictEqual([]);
+
+        gate.resolve(undefined);
+        await flush();
+
+        expect(api.logoutCalls).toStrictEqual([held]);
+        expect(persistence.snapshot).toStrictEqual({ revision: 2, session: null });
+        await expect(settles(next)).resolves.toBe(false);
+
+        logout.resolve(undefined);
+
+        await expect(switching).resolves.toStrictEqual({
+            kind: 'unconfirmed',
+            error: new HttpError(502, 'Bad Gateway.'),
+        });
+        await expect(next).resolves.toStrictEqual({ kind: 'superseded' });
+        expect(api.calls).toStrictEqual(['switch', 'logout']);
+    });
+
+    it('signs an unconfirmed switch that presented no refresh token out when its clear fails, reporting the failure', async () => {
+        const held = tokens('a', { refreshToken: null });
+        const { state, api, persistence, context } = await signedIn(held);
+        const failure = new Error('unavailable');
+        api.switches.push({ kind: 'unconfirmed', error: new NetworkError('offline') });
+        persistence.clearFailure = failure;
+
+        await expect(switchSession(state, context, NORTH)).resolves.toStrictEqual({ kind: 'failed', error: failure });
+        expect(state).toStrictEqual(createInitialSessionState());
+        expect(persistence.snapshot).toStrictEqual({ revision: 1, session: { lineage: HELD, tokens: held } });
+        expect(api.logoutCalls).toStrictEqual([held]);
+    });
+
+    it.each([
+        ['a clear', clearSession, [tokens('a', { refreshToken: null })]],
+        ['a sign-out', logoutSession, [tokens('a', { refreshToken: null }), tokens('a', { refreshToken: null })]],
+    ])(
+        'signs an unconfirmed switch that presented no refresh token out once %s that overtook it settles',
+        async (_label, end, logouts) => {
+            const { state, api, persistence, context } = await signedIn(tokens('a', { refreshToken: null }));
+            const response = deferred<SwitchResult>();
+            const gate = deferred<undefined>();
+            api.switches.push(response.promise);
+
+            const switching = switchSession(state, context, NORTH);
+
+            await flush();
+            persistence.clearGate = gate.promise;
+            const ending = end(state, context);
+
+            response.resolve({ kind: 'unconfirmed', error: new NetworkError('offline') });
+
+            await expect(settles(switching)).resolves.toBe(false);
             expect(api.logoutCalls).toStrictEqual([]);
+
+            gate.resolve(undefined);
+            await ending;
+
+            await expect(switching).resolves.toStrictEqual({ kind: 'superseded' });
+            expect(api.logoutCalls).toStrictEqual(logouts);
+            expect(persistence.snapshot).toStrictEqual({ revision: 2, session: null });
         },
     );
 

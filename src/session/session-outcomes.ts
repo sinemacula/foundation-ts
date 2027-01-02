@@ -243,7 +243,8 @@ export type RefreshOutcome<P extends PendingAuthentication = PendingAuthenticati
  * - `destinationRefused`: the session is kept
  * - `retryable`: the session is kept; a later switch may succeed
  * - `unconfirmed`: the server may have switched, so the session was cleared
- *   from state and persistence, without a server sign-out; sign in again
+ *   from state and persistence, and a server sign-out attempted only when the
+ *   switch presented no refresh token, as in cookie transport; sign in again
  * - `failed`: the session is kept when nothing was sent or the server proved it
  *   did not switch; the state was reset, and the destination's session signed
  *   out on the server, when that could not be persisted; and the session was

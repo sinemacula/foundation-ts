@@ -604,34 +604,79 @@ describe('contexts sharing a persisted session', () => {
             },
         );
 
+        it("clear every context when the answer is lost, so none holds the destination's tokens under the earlier user", async () => {
+            const built = world({ destinations: { south: 'lost' } });
+            const [a, b] = await twoSignedIn(built);
+            const spent = b.state.refreshToken;
+
+            await expect(switchSession(a.state, a.context, 'south')).resolves.toStrictEqual({
+                kind: 'unconfirmed',
+                error: new HttpError(502, 'Bad Gateway.'),
+            });
+            await expect(refreshSession(b.state, b.context)).resolves.toStrictEqual({ kind: 'superseded' });
+
+            for (const { state } of [a, b]) {
+                expect(state).toStrictEqual(createInitialSessionState());
+            }
+
+            expect(served(built.server, 'logout')).toBe(0);
+            expect(served(built.server, 'refresh')).toBe(0);
+
+            const retried = await built.server.api({ accessToken: () => null }).refresh(spent);
+
+            expect(retried.kind === 'refreshed' && built.server.principalOf(retried.tokens.accessToken)).toBe('south');
+        });
+
+        it('clear every context when the answer is lost in cookie transport, signing out the cookie it set', async () => {
+            const built = world({ transport: 'cookie', destinations: { south: 'lost' } });
+            const [a, b] = await twoSignedIn(built);
+
+            await expect(switchSession(a.state, a.context, 'south')).resolves.toStrictEqual({
+                kind: 'unconfirmed',
+                error: new HttpError(502, 'Bad Gateway.'),
+            });
+            await expect(refreshSession(b.state, b.context)).resolves.toStrictEqual({ kind: 'superseded' });
+
+            for (const { state } of [a, b]) {
+                expect(state).toStrictEqual(createInitialSessionState());
+            }
+
+            expect(served(built.server, 'logout')).toBe(1);
+            expect(served(built.server, 'refresh')).toBe(0);
+            expect(built.server.session('s1')?.revoked).toBe('signed_out');
+            await expect(built.server.api({ accessToken: () => null }).refresh(null)).resolves.toMatchObject({
+                kind: 'rejected',
+                reason: 'missingCookie',
+            });
+        });
+
         it.each([
-            ['body', {}],
-            ['cookie', { transport: 'cookie' as const }],
+            ['live', 0],
+            ['expired', 61_000],
         ])(
-            "clear every context when the answer is lost, so none holds the destination's tokens under the earlier user, in %s transport",
-            async (_label, options) => {
-                const built = world({ ...options, destinations: { south: 'lost' } });
+            'keep another context off the destination when a lost cookie switch cannot clear the store, its bearer %s',
+            async (_label, wait) => {
+                const built = world({ transport: 'cookie', accessTtlMs: 60_000, destinations: { south: 'lost' } });
                 const [a, b] = await twoSignedIn(built);
-                const spent = b.state.refreshToken;
+
+                built.advance(wait);
+                built.storage.failures = 1;
 
                 await expect(switchSession(a.state, a.context, 'south')).resolves.toStrictEqual({
-                    kind: 'unconfirmed',
-                    error: new HttpError(502, 'Bad Gateway.'),
+                    kind: 'failed',
+                    error: new Error('quota'),
                 });
-                await expect(refreshSession(b.state, b.context)).resolves.toStrictEqual({ kind: 'superseded' });
+                await expect(refreshSession(b.state, b.context)).resolves.toMatchObject({
+                    kind: 'rejected',
+                    reason: 'missingCookie',
+                });
 
                 for (const { state } of [a, b]) {
                     expect(state).toStrictEqual(createInitialSessionState());
                 }
 
-                expect(served(built.server, 'logout')).toBe(0);
-                expect(served(built.server, 'refresh')).toBe(0);
-
-                const retried = await built.server.api({ accessToken: () => null }).refresh(spent);
-
-                expect(retried.kind === 'refreshed' && built.server.principalOf(retried.tokens.accessToken)).toBe(
-                    'south',
-                );
+                expect(built.server.session('s1')?.revoked).toBe('signed_out');
+                expect(served(built.server, 'logout')).toBe(1);
             },
         );
 

@@ -161,8 +161,8 @@ interface Scope {
 }
 
 /**
- * How a hydration, refresh or access-token replacement tells whether it still
- * applies.
+ * How a hydration, refresh, switch or access-token replacement tells whether it
+ * still applies.
  */
 interface Turn {
     /** Whether the transition still applies. */
@@ -173,13 +173,13 @@ interface Turn {
 }
 
 /**
- * A sign-in whose session is installed and persisted.
+ * A sign-in or switch whose session is installed and persisted.
  */
 interface Installed {
     /** The session is installed. */
     readonly kind: 'installed';
 
-    /** Whether the sign-in is still the latest and its session still held. */
+    /** Whether the installed session is still held and, for a sign-in, its attempt still the latest. */
     readonly isCurrent: () => boolean;
 }
 
@@ -255,6 +255,14 @@ type SwitchSettlement<P extends PendingAuthentication> =
           /** The tokens the server issued. */
           readonly issued: SessionTokens;
       };
+
+/**
+ * What a switch's exchange came to: the switched session installed, or what the
+ * switch reports instead.
+ */
+type SwitchExchange<P extends PendingAuthentication> =
+    | Installed
+    | Exclude<SwitchOutcome<P>, Record<'kind', 'switched' | 'switchedWithoutUser'>>;
 
 /**
  * A refresh outcome that hands no pending session back.
@@ -491,14 +499,18 @@ export async function refreshSession<U extends SessionUser, C, P extends Pending
  * supersedes the switch, and a failed read or write fails it, without a
  * request. The destination's session is persisted over the session presented
  * and any later rotation of it, then installed under a new lineage, so every
- * context treats it as another session and loads its user again, and work
+ * other context adopts it as another session, dropping its user, and work
  * captured against the earlier session is superseded; when it cannot be
  * persisted, it is signed out on the server and the state reset. A pending
  * answer, a refused refresh credential, or an answer that does not confirm
  * whether the server switched clears the session from state and persistence
  * without a server sign-out; a refused destination, or a failure that proves
- * the server did not switch, keeps it. The user is loaded once the lock is
- * released, and the switched session kept when that fails.
+ * the server did not switch, keeps it. An unconfirmed switch that presented no
+ * refresh token, as in cookie transport, then attempts a server sign-out with
+ * the tokens it held, whatever became of the session, so a cookie the lost
+ * answer may have set is deleted before another context's exchange can present
+ * it. The user is loaded once the lock is released, and the switched session
+ * kept when that fails.
  *
  * A switch applies only to the session it started on: once that is replaced or
  * signed out, in this context or by adopting another context's session, the
@@ -506,7 +518,8 @@ export async function refreshSession<U extends SessionUser, C, P extends Pending
  * persistence operations the state has queued settle, the lock held until then.
  * When a pending, refused or unconfirmed session cannot be cleared from
  * persistence, it stays readable by other contexts, one of which may refresh it
- * once the lock is released.
+ * once the lock is released, unless the sign-out an unconfirmed switch attempts
+ * deleted the cookie it would present.
  *
  * @throws {@link SessionError} when the gateway cannot switch or the context
  * creates an empty lineage, before anything is sent
@@ -538,7 +551,7 @@ export async function switchSession<U extends SessionUser, C, P extends PendingA
         lineage,
         turn: { isCurrent: () => ledger.session === session, attempt: ledger.signInAttempt },
     };
-    let exchanged: Installed | Exclude<SwitchOutcome<P>, Record<'kind', 'switched' | 'switchedWithoutUser'>>;
+    let exchanged: SwitchExchange<P>;
 
     try {
         exchanged = await exchangeLockOf(context, ledger).run(() =>
@@ -912,15 +925,17 @@ async function retryUnsaved(scope: Scope, turn: Turn): Promise<Unasked | null> {
 
 /**
  * Switch while holding the exchange lock: bring the state in line with the
- * persisted session, ask the server, settle its answer, then sign out a
- * switched session that is not kept.
+ * persisted session, ask the server, then conclude its answer. An unconfirmed
+ * answer to a switch that presented no refresh token is then signed out on the
+ * server with the tokens presented, since a cookie the lost answer may have set
+ * belongs to no context.
  */
 async function exchangeSwitch<P extends PendingAuthentication>(
     scope: Scope,
     api: Pick<SessionApi, 'logout'>,
     change: Switch,
     send: (refreshToken: string | null) => Promise<SwitchResult<P>>,
-): Promise<Installed | Exclude<SwitchOutcome<P>, Record<'kind', 'switched' | 'switchedWithoutUser'>>> {
+): Promise<SwitchExchange<P>> {
     const { state, ledger } = scope;
     const { turn } = change;
     const settled = await (ledger.unsaved === null ? catchUp(scope, turn) : retryUnsaved(scope, turn));
@@ -933,10 +948,32 @@ async function exchangeSwitch<P extends PendingAuthentication>(
         return SUPERSEDED;
     }
 
+    const presented = heldTokens(state);
     const result = await requestSwitch(send, state.refreshToken);
+    const exchanged = await concludeSwitch(scope, api, change, result);
+
+    if (result.kind === 'unconfirmed' && presented?.refreshToken === null) {
+        await relinquish(api, presented);
+    }
+
+    return exchanged;
+}
+
+/**
+ * Settle a switch's answer, then reset the state when the switched session
+ * could not be persisted, or sign out a switched session that is not kept once
+ * the persistence operations the state has queued settle.
+ */
+async function concludeSwitch<P extends PendingAuthentication>(
+    scope: Scope,
+    api: Pick<SessionApi, 'logout'>,
+    change: Switch,
+    result: SwitchResult<P>,
+): Promise<SwitchExchange<P>> {
+    const { ledger } = scope;
     const settlement = await ledger.operations.run(() => settleSwitch(scope, change, result));
 
-    if (settlement.kind === 'unpersisted' && turn.isCurrent()) {
+    if (settlement.kind === 'unpersisted' && change.turn.isCurrent()) {
         await reset(scope).catch(() => undefined);
         await relinquish(api, settlement.issued);
 
@@ -1153,8 +1190,7 @@ async function loadSwitchedUser<U extends SessionUser>(
 }
 
 /**
- * Sign out on the server a session issued to an exchange that discarded it,
- * which no context holds, swallowing a failure.
+ * Sign out on the server a session an exchange discarded, swallowing a failure.
  */
 async function relinquish(api: Pick<SessionApi, 'logout'>, tokens: SessionTokens): Promise<void> {
     try {
