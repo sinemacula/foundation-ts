@@ -127,18 +127,19 @@ const core = await bootFoundationCore(
 The policy retries only GETs, `send('GET')` and `downloadResponse` included, and never a write: repeating one safely
 needs an idempotency key, which is the caller's decision. For a GET:
 
-- a `NetworkError`, `TimeoutError` included, waits the backoff, an equal-jittered `ExponentialBackoff` by default;
 - a 429, 502, 503 or 504 whose `Retry-After` parses, as delay-seconds or any of the three HTTP-date forms, waits exactly
-  that long, or fails at once when that exceeds `maxRetryAfter` (30 seconds by default);
-- a 502, 503 or 504 without a usable `Retry-After` waits the backoff, and a 429 without one is not retried;
+  that long, or fails at once when that exceeds `maxRetryAfter` (30 seconds by default), even when its body then fails;
+- any other `NetworkError`, `TimeoutError` included, waits the backoff, equal-jittered `ExponentialBackoff` by default;
+- a 502, 503 or 504 `HttpError` without a usable `Retry-After` waits the backoff, and a 429 without one is not retried;
 - a `MaintenanceError` or `CancelledError` never is.
 
 Each wait spends one of the `attempts` (2 by default). The response-error handler is called once, for the final failure,
 when the final attempt resolved its request and `notifyOnError` is not false; a cancellation, such as an abort during a
 wait, which rejects at once with a `CancelledError`, and a throw from the clock or the backoff are not reported.
 Interceptors re-run on each attempt. The timeout covers each attempt, not the waits, and `maxRetryAfter` bounds each
-wait, not the whole request. HTTP-dates are measured on the client clock, `retry.now`, which defaults to `Date.now`.
-There is no per-request opt-out: a GET that must not be retried this way goes through a client without a policy.
+`Retry-After` wait, not a backoff or the whole request. HTTP-dates are measured on the client clock, `retry.now`, which
+defaults to `Date.now`. There is no per-request opt-out: a GET that must not be retried this way goes through a client
+without a policy.
 
 `Retry-After` dates are matched strictly (case-sensitive names, single spaces, `GMT`), and a malformed value counts as
 absent. In a browser, a cross-origin `Retry-After` is visible only when the API lists it in
