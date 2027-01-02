@@ -117,8 +117,8 @@ const REFRESH_TOKEN = /^refresh-(s\d+)-(\d+)$/u;
 /**
  * Serve the session endpoints from memory. Sign-in, refresh and sign-out
  * responses set or delete the refresh cookie in one jar every context shares;
- * refusals are `HttpError(401)`, a cookie refresh that arrives without one
- * rejected with reason `missingCookie`, and a wrong password `HttpError(422)`.
+ * refusals are `HttpError(401)`, with reason `missingCookie` when a cookie
+ * refresh arrives without the cookie, and a wrong password `HttpError(422)`.
  */
 export class FakeAuthServer {
     /** Every request served, in order. */

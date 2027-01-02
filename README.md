@@ -267,10 +267,11 @@ results further apart than a probe cycle never count towards one window.
 
 With the cookie transport, a browser that blocks the API's refresh cookie signs in, then sends its first refresh without
 the cookie. The refresh is still `rejected` and clears the session. A gateway that knows the request carried no refresh
-cookie says so with `reason: 'missingCookie'`, so the application can explain the sign-out; the absence alone does not
-say why, since a cookie that expired or was cleared is missing too. APIs pick their own code for this refusal: in cookie
-transport, the default gateway adds `reason: 'missingCookie'` to a rejection when the response is a 401 whose
-`error.code` matches `missingRefreshCookieCode`. Without this option, its rejections carry no reason.
+cookie gives the rejection `reason: 'missingCookie'`, which the refresh outcome keeps, so the application can check
+`outcome.kind === 'rejected' && outcome.reason === 'missingCookie'` to explain the sign-out. The reason does not say the
+cookie was blocked, since one that expired or was cleared is missing too. APIs pick their own code for this refusal: in
+cookie transport, the default gateway gives a rejection this reason when the response is a 401 whose `error.code`
+matches `missingRefreshCookieCode`. Without this option, its rejections carry no reason.
 
 ### React Native
 
