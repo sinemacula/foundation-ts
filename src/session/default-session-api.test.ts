@@ -484,6 +484,7 @@ describe('createDefaultSessionApi', () => {
             ['another code', { missingRefreshCookieCode: MISSING_COOKIE_CODE }, ApiErrorCode.Unauthenticated],
             ['no code', { missingRefreshCookieCode: MISSING_COOKIE_CODE }, null],
             ['a code when none is configured', {}, MISSING_COOKIE_CODE],
+            ['the API version code when none is configured', {}, ApiErrorCode.ApiVersionRequired],
         ] as const)('rejects a cookie refresh answered 401 with %s without a reason', async (_label, options, code) => {
             const http = new FakeHttpClient();
             const error = new HttpError(401, 'Unauthenticated.', null, { code });
@@ -508,6 +509,19 @@ describe('createDefaultSessionApi', () => {
             await expect(
                 gateway(http, { transport: 'cookie', missingRefreshCookieCode: MISSING_COOKIE_CODE }).refresh(null),
             ).resolves.toStrictEqual({ kind, error });
+        });
+
+        it('never reads a missing API version as a missing cookie, even when its code is configured', async () => {
+            const http = new FakeHttpClient();
+            const error = new HttpError(400, 'API version required.', null, { code: ApiErrorCode.ApiVersionRequired });
+            http.queueError(error);
+
+            await expect(
+                gateway(http, {
+                    transport: 'cookie',
+                    missingRefreshCookieCode: ApiErrorCode.ApiVersionRequired,
+                }).refresh(null),
+            ).resolves.toStrictEqual({ kind: 'failed', error });
         });
 
         it('ignores the configured code in body transport', async () => {

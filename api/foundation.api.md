@@ -604,9 +604,15 @@ export declare const ApiErrorCode: {
     readonly PreconditionFailed: 10114;
     readonly PreconditionRequired: 10115;
     readonly UnsupportedMediaType: 10116;
+    readonly IdempotencyKeyRequired: 10117;
+    readonly InvalidIdempotencyKey: 10118;
+    readonly IdempotencyKeyInUse: 10119;
+    readonly IdempotencyKeyReused: 10120;
     readonly MaintenanceMode: 10200;
     readonly QueryTooExpensive: 10201;
-    readonly RefreshCookieMissing: 10202;
+    readonly ApiVersionRequired: 10202;
+    readonly UnsupportedApiVersion: 10203;
+    readonly RetiredApiVersion: 10204;
 };
 export type ApiErrorCode = (typeof ApiErrorCode)[keyof typeof ApiErrorCode];
 export declare class NetworkError extends Error {
